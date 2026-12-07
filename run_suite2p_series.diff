@@ -1,0 +1,286 @@
+--- a/scripts/run_suite2p_series.py
++++ b/scripts/run_suite2p_series.py
+@@ -91,6 +91,83 @@
+             idx, name)
+ 
+ 
++def apply_overrides(settings: dict, args) -> dict:
++    """Overwrite Suite2p's own defaults only where the command line asks to.
++
++    Suite2p's defaults are the single source of truth. Every registration
++    argument defaults to None, which means "keep Suite2p's value"; a value is
++    written into `settings` only when it was given. The returned dict names
++    exactly what was changed, so the run record shows the departures from
++    Suite2p and nothing else.
++
++    Holding a second set of defaults here is what broke the December runs:
++    this script defaulted to smooth_sigma_time=1.0 and torch_device=cuda while
++    Suite2p defaults to 0, and that pair is the one combination Suite2p 1.1.0
++    cannot run (see check_device_smoothing).
++    """
++    reg = settings.setdefault("registration", {})
++    nr = reg.get("nonrigid_settings")
++    nrt = nr if isinstance(nr, dict) else reg
++    over = {}
++
++    def put(target, key, value, name):
++        if value is None:
++            return
++        target[key] = value
++        over[name] = value
++
++    put(settings, "torch_device", args.torch_device, "torch_device")
++    put(settings, "tau", args.tau, "tau")
++    put(reg, "nonrigid", args.nonrigid, "registration.nonrigid")
++    put(nrt, "block_size", list(args.block_size) if args.block_size else None,
++        "registration.block_size")
++    put(nrt, "snr_thresh", args.snr_thresh, "registration.snr_thresh")
++    put(nrt, "maxregshiftNR", args.maxregshift_nr, "registration.maxregshiftNR")
++    put(reg, "maxregshift", args.maxregshift, "registration.maxregshift")
++    put(reg, "smooth_sigma_time", args.smooth_sigma_time,
++        "registration.smooth_sigma_time")
++    put(reg, "two_step_registration", args.two_step,
++        "registration.two_step_registration")
++    put(reg, "do_bidiphase", args.do_bidiphase, "registration.do_bidiphase")
++    return over
++
++
++def effective_registration(settings: dict) -> dict:
++    """The registration values Suite2p will actually use, after overrides."""
++    reg = settings.get("registration", {})
++    nr = reg.get("nonrigid_settings")
++    nrt = nr if isinstance(nr, dict) else reg
++    return {
++        "torch_device": settings.get("torch_device"),
++        "nonrigid": bool(reg.get("nonrigid", False)),
++        "block_size": nrt.get("block_size"),
++        "smooth_sigma_time": float(reg.get("smooth_sigma_time", 0) or 0),
++        "two_step_registration": bool(reg.get("two_step_registration", False)),
++        "do_bidiphase": bool(reg.get("do_bidiphase", False)),
++    }
++
++
++def check_device_smoothing(eff: dict, cuda_available: bool) -> str | None:
++    """Return an error message if Suite2p 1.1.0 is certain to fail.
++
++    In suite2p 1.1.0, registration/rigid.py passes the phase-correlation tensor
++    to utils.temporal_smooth, which calls scipy's gaussian_filter1d on it. On a
++    GPU tensor that raises "can't convert cuda:0 device type tensor to numpy"
++    while the reference image is being built. The path is only taken when
++    smooth_sigma_time > 0, which is not Suite2p's default.
++    """
++    if eff["smooth_sigma_time"] <= 0:
++        return None
++    dev = eff["torch_device"]
++    on_gpu = (dev is None and cuda_available) or (dev is not None and "cuda" in str(dev))
++    if not on_gpu:
++        return None
++    return (f"smooth_sigma_time={eff['smooth_sigma_time']:g} on device "
++            f"{dev or 'auto (cuda)'} fails in suite2p 1.1.0: temporal_smooth "
++            "passes a GPU tensor to scipy.\n  Use --torch-device cpu, or leave "
++            "--smooth-sigma-time at Suite2p's default (0).")
++
++
+ def detect_in_movie(args, save_path: Path) -> int:
+     """Detect ROIs in a movie that has already been registered.
+ 
+@@ -163,8 +240,10 @@
+ 
+         settings = copy.deepcopy(params["settings"].default)
+         settings["fs"] = float(fs)
+-        settings["tau"] = args.tau
+-        settings["torch_device"] = args.torch_device
++        if args.tau is not None:
++            settings["tau"] = args.tau
++        if args.torch_device is not None:
++            settings["torch_device"] = args.torch_device
+         if diameter:
+             settings["diameter"] = [float(diameter), float(diameter)]
+         run = settings.setdefault("run", {})
+@@ -225,7 +304,7 @@
+     return 0
+ 
+ 
+-def main(argv=None) -> int:
++def build_parser() -> argparse.ArgumentParser:
+     p = argparse.ArgumentParser(
+         description="one Suite2p run over a series of acquisitions",
+         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+@@ -281,37 +360,50 @@
+                    metavar=("Y", "X"))
+     p.add_argument("--nbins", type=int, default=None,
+                    help="max binned frames used for detection")
+-    p.add_argument("--tau", type=float, default=0.5)
+-    p.add_argument("--nonrigid", action="store_true",
+-                   help="add a piecewise-rigid pass. Suite2p runs it AFTER the "
+-                        "rigid one within the same pass, so this gives the "
+-                        "rigid-then-non-rigid sequence NoRMCorre uses, and "
+-                        "two-step registration then repeats the pair against a "
+-                        "refined reference")
++    # Registration arguments default to None = keep Suite2p's own value.
++    # See apply_overrides; the run record lists only what was changed.
++    p.add_argument("--tau", type=float, default=None,
++                   help="stored for provenance; deconvolution is not used "
++                        "(default: Suite2p's)")
++    p.add_argument("--nonrigid", action=argparse.BooleanOptionalAction,
++                   default=None,
++                   help="piecewise-rigid pass after the rigid one. Suite2p "
++                        "enables it by default; --no-nonrigid gives rigid only")
+     p.add_argument("--block-size", type=int, nargs=2, default=None,
+                    metavar=("Y", "X"),
+                    help="non-rigid block size in pixels. Suite2p's default of "
+                         "128 leaves a single block on a 128-pixel field, which "
+                         "is just the rigid shift again; 32 or 48 gives a real "
+-                        "grid. Required to use --nonrigid on a small field")
+-    p.add_argument("--snr-thresh", type=float, default=1.2,
++                        "grid. Required for non-rigid on a small field")
++    p.add_argument("--snr-thresh", type=float, default=None,
+                    help="a block whose correlation peak is weaker than this "
+                         "keeps the rigid shift instead of its own. Raise it at "
+                         "low signal-to-noise, where a per-block estimate "
+                         "follows the noise")
+-    p.add_argument("--maxregshift-nr", type=float, default=5.0,
++    p.add_argument("--maxregshift-nr", type=float, default=None,
+                    help="largest shift a single block may take, in pixels")
+-    p.add_argument("--nonrigid-min-size", type=int, default=256)
+-    p.add_argument("--maxregshift", type=float, default=0.1)
+-    p.add_argument("--smooth-sigma-time", type=float, default=1.0,
+-                   help="temporal smoothing for SHIFT ESTIMATION only; the saved data "
+-                        "is not smoothed. Helps at low SNR")
+-    p.add_argument("--two-step", action="store_true", default=True)
+-    p.add_argument("--do-bidiphase", action="store_true", default=True)
+-    p.add_argument("--torch-device", default="cuda")
++    p.add_argument("--nonrigid-min-size", type=int, default=256,
++                   help="fields smaller than this need an explicit --block-size "
++                        "for non-rigid registration (a check of this script, "
++                        "not a Suite2p setting)")
++    p.add_argument("--maxregshift", type=float, default=None)
++    p.add_argument("--smooth-sigma-time", type=float, default=None,
++                   help="temporal smoothing for SHIFT ESTIMATION only; the saved "
++                        "data is not smoothed. Helps at low SNR. Values > 0 fail "
++                        "on cuda in suite2p 1.1.0")
++    p.add_argument("--two-step", action=argparse.BooleanOptionalAction,
++                   default=None)
++    p.add_argument("--do-bidiphase", action=argparse.BooleanOptionalAction,
++                   default=None)
++    p.add_argument("--torch-device", default=None,
++                   help="cpu or cuda (default: Suite2p's choice)")
+     p.add_argument("--force", action="store_true")
+     p.add_argument("--dry-run", action="store_true")
+-    args = p.parse_args(argv)
++    return p
++
++
++def main(argv=None) -> int:
++    args = build_parser().parse_args(argv)
+ 
+     ds = args.dataset.expanduser().resolve()
+     raw = ds / "raw"
+@@ -429,7 +521,26 @@
+     print(f"  total {total} frames = {total / fs / 60:.1f} min at {fs:.4g} Hz, "
+           f"{ny} x {nx} px")
+ 
+-    nonrigid = args.nonrigid
++    # --- settings: Suite2p's defaults, then only the requested overrides -----
++    import suite2p
++    params = inspect.signature(suite2p.run_s2p).parameters
++    if "settings" not in params:
++        print("ERROR: this script targets the suite2p 1.1 API", file=sys.stderr)
++        return 2
++    settings = copy.deepcopy(params["settings"].default)
++    overrides = apply_overrides(settings, args)
++    eff = effective_registration(settings)
++    try:
++        import torch
++        cuda_ok = bool(torch.cuda.is_available())
++    except ImportError:
++        cuda_ok = False
++    msg = check_device_smoothing(eff, cuda_ok)
++    if msg:
++        print(f"\nERROR: {msg}", file=sys.stderr)
++        return 2
++
++    nonrigid = eff["nonrigid"]
+     block = tuple(args.block_size) if args.block_size else None
+     if nonrigid and min(ny, nx) < args.nonrigid_min_size:
+         if block is None and not args.force:
+@@ -455,6 +566,12 @@
+         print(f"\nscale: {px:.3g} um/px -> FOV {nx * px:.0f} x {ny * px:.0f} um; "
+               f"a {args.soma_um:g} um soma spans {args.soma_um / px:.1f} px")
+ 
++    print("\nregistration (Suite2p defaults unless marked *):")
++    for k, v in eff.items():
++        key = k if k == "torch_device" else f"registration.{k}"
++        star = " *" if key in overrides else ""
++        print(f"  {k:22s} {v}{star}")
++
+     if args.dry_run:
+         print(f"\n--dry-run: would write to {save_path}")
+         print(f"  registration: {'rigid then non-rigid' if nonrigid else 'rigid'}, one reference "
+@@ -462,17 +579,7 @@
+         print(f"  detection: {args.algorithm}, diameter={diameter}")
+         return 0
+ 
+-    # --- settings ------------------------------------------------------------
+-    import suite2p
+-    params = inspect.signature(suite2p.run_s2p).parameters
+-    if "settings" not in params:
+-        print("ERROR: this script targets the suite2p 1.1 API", file=sys.stderr)
+-        return 2
+-    settings = copy.deepcopy(params["settings"].default)
+-
+     settings["fs"] = float(fs)
+-    settings["tau"] = args.tau
+-    settings["torch_device"] = args.torch_device
+     if diameter:
+         settings["diameter"] = [float(diameter), float(diameter)]
+ 
+@@ -482,21 +589,7 @@
+     run["do_detection"] = True
+     run["do_deconvolution"] = False        # not part of this pipeline
+ 
+-    reg = settings.setdefault("registration", {})
+-    reg["nonrigid"] = nonrigid
+-    if nonrigid:
+-        # the non-rigid parameters live in their own group in some versions and
+-        # beside the others in the rest; set whichever exists
+-        nr = reg.get("nonrigid_settings")
+-        target = nr if isinstance(nr, dict) else reg
+-        if block is not None:
+-            target["block_size"] = list(block)
+-        target["snr_thresh"] = args.snr_thresh
+-        target["maxregshiftNR"] = args.maxregshift_nr
+-    reg["maxregshift"] = args.maxregshift
+-    reg["smooth_sigma_time"] = args.smooth_sigma_time
+-    reg["two_step_registration"] = args.two_step
+-    reg["do_bidiphase"] = args.do_bidiphase
++    # registration settings were already resolved by apply_overrides
+ 
+     det = settings.setdefault("detection", {})
+     det["algorithm"] = args.algorithm
+@@ -552,13 +645,13 @@
+         nplanes=1,
+         nchannels=nch,
+         functional_chan=args.functional_chan,
+-        keep_movie_raw=args.two_step,
++        keep_movie_raw=eff["two_step_registration"],
+     )
+ 
+-    print(f"\nrunning Suite2p on {args.torch_device}")
++    print(f"\nrunning Suite2p on {eff['torch_device'] or 'auto'}")
+     print(f"  {len(files)} file(s), one reference, "
+           + ("rigid then non-rigid" if nonrigid else "rigid")
+-          + (", two-step" if args.two_step else ""))
++          + (", two-step" if eff["two_step_registration"] else ""))
+     print(f"  nchannels={nch}  functional_chan={args.functional_chan}")
+     print(f"  detection={args.algorithm}  diameter={settings.get('diameter')}"
+           + ("  denoise=True" if det.get("denoise") else ""))
+@@ -630,6 +723,8 @@
+             "n_roi_detected": int(len(stat)),
+             "n_roi_iscell": int(iscell[:, 0].sum()),
+             "ledger": ledger,
++            "overrides_of_suite2p_defaults": json.loads(
++                json.dumps(overrides, default=str)),
+             "settings": json.loads(json.dumps(settings, default=str)),
+             "python": sys.version.split()[0],
+             "note": "single registration reference and single detection pass across "

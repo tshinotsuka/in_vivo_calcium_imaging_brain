@@ -288,13 +288,25 @@ process_one() {
   if has indep; then
     local raw_dir pat_i base_dir f name tag indep_csvs indep_labels
     raw_dir="$DATASET/raw"
-    indep_csvs=(); indep_labels=()
+    indep_csvs=(); indep_labels=(); seen_tags=""
     for f in $(ls "$raw_dir"/$pat 2>/dev/null | sort); do
       name="$(basename "$f" .tif)"
       case "$name" in *_cond-qc_*) continue;; esac
-      tag="$(printf '%s' "$name" | sed -n 's/.*_\(cond-[^_]*_run-[0-9]*\).*/\1/p')"
+      # everything after the session, including the acquisition number: a
+      # series can put every acquisition under one run number and distinguish
+      # them only by that trailing index, and a tag that dropped it would send
+      # all of them to the same directory to overwrite each other
+      tag="$(printf '%s' "$name" | sed -n 's/.*_ses-[^_]*_//p')"
       [ -n "$tag" ] || tag="$name"
       base_dir="$W/indep/$tag"
+      if [ -n "${seen_tags:-}" ] && printf '%s' "$seen_tags" | grep -qx "$tag"; then
+        echo "!!! [indep] two acquisitions share the tag '$tag'; the second "\
+             "would overwrite the first" >&2
+        FAILED="${FAILED}indep-tag-collision "
+        continue
+      fi
+      seen_tags="${seen_tags:-}$tag
+"
       if [ ! -f "$base_dir/s2p/suite2p/plane0/F.npy" ]; then
         run "$ENV_S2P" "indep detect $tag" "$SCRIPTS/run_suite2p_series.py" \
             --dataset "$DATASET" --pattern "$(basename "$f")" \
