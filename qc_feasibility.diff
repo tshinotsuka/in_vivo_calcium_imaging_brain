@@ -1,0 +1,227 @@
+--- a/scripts/qc_feasibility.py
++++ b/scripts/qc_feasibility.py
+@@ -47,6 +47,9 @@
+ 
+ import numpy as np
+ 
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
++from ivcalc import io, traces, viz  # noqa: E402
++
+ import matplotlib
+ 
+ matplotlib.use("Agg")
+@@ -58,29 +61,9 @@
+ # ---------------------------------------------------------------------------
+ 
+ 
+-def rolling_baseline(F: np.ndarray, win: int, pct: float = 10.0) -> np.ndarray:
+-    """Percentile baseline in a sliding window, evaluated on a coarse grid."""
+-    n = F.shape[1]
+-    win = max(int(win), 3)
+-    step = max(win // 4, 1)
+-    centres = np.arange(0, n, step)
+-    vals = np.empty((F.shape[0], centres.size), dtype=np.float32)
+-    for j, c in enumerate(centres):
+-        a, b = max(0, c - win // 2), min(n, c + win // 2 + 1)
+-        vals[:, j] = np.percentile(F[:, a:b], pct, axis=1)
+-    out = np.empty_like(F, dtype=np.float32)
+-    for i in range(F.shape[0]):
+-        out[i] = np.interp(np.arange(n), centres, vals[i])
+-    return out
+-
+-
+-def dff(F: np.ndarray, F0: np.ndarray, floor: float = 1.0) -> np.ndarray:
+-    return (F - F0) / np.maximum(F0, floor)
+-
+-
+-def nu_of(dff_pct: np.ndarray, fs: float) -> np.ndarray:
+-    """Standardised noise in %/sqrt(Hz). Input must be dF/F in percent."""
+-    return np.median(np.abs(np.diff(dff_pct, axis=1)), axis=1) / np.sqrt(fs)
++# Noise level from ivcalc. The name is kept because tests/selftest_feas.py
++# calls Q.nu_of.
++nu_of = traces.nu
+ 
+ 
+ def phase_randomised(X: np.ndarray, rng) -> np.ndarray:
+@@ -176,16 +159,8 @@
+ # ---------------------------------------------------------------------------
+ 
+ 
+-def _roi_edge(entry, shape):
+-    """Boundary pixels of one ROI mask, for an outline that does not hide the cell."""
+-    m = np.zeros(shape, bool)
+-    m[entry["ypix"], entry["xpix"]] = True
+-    inner = (np.roll(m, 1, 0) & np.roll(m, -1, 0)
+-             & np.roll(m, 1, 1) & np.roll(m, -1, 1))
+-    return m & ~inner
+-
+-
+-def panel_rois(ops, stat, iscell, out: Path, clip=(1.0, 99.5)):
++def panel_rois(ops, stat, out: Path, clip=(1.0, 99.5), offset=(0, 0),
++               label="accepted"):
+     """Mean image, ROI outlines over it, and the ROI size distribution.
+ 
+     The middle panel outlines each ROI and numbers it rather than filling it in:
+@@ -196,7 +171,10 @@
+     whether detection is missing cells or the expression is sparse.
+     """
+     img = ops.get("meanImg")
+-    keep = iscell[:, 0].astype(bool)
++    # Every ROI passed in is drawn and measured. The caller has already chosen
++    # accepted-only or all; filtering again on iscell here made --all-roi draw
++    # and size only the accepted ROIs while the traces used all of them.
++    keep = np.ones(len(stat), bool)
+     npix = np.array([len(s["xpix"]) for s in stat])
+     diam = 2 * np.sqrt(npix / np.pi)  # equivalent-circle diameter, px
+ 
+@@ -215,16 +193,17 @@
+     for s, ok in zip(stat, keep):
+         if not ok:
+             continue
+-        ys, xs = np.nonzero(_roi_edge(s, shape))
++        ys, xs = np.nonzero(viz.roi_edge(s, shape, offset))
+         axes[1].plot(xs, ys, ".", ms=1.6, color=colors[k], alpha=0.95)
+-        axes[1].text(float(np.mean(s["xpix"])) + 3, float(np.mean(s["ypix"])) - 3,
++        axes[1].text(float(np.mean(s["xpix"])) - offset[1] + 3,
++                     float(np.mean(s["ypix"])) - offset[0] - 3,
+                      str(k + 1), color=colors[k], fontsize=7, fontweight="bold",
+                      ha="left", va="bottom")
+         k += 1
+ 
+     axes[0].set_title(f"mean image (display {clip[0]:g}-{clip[1]:g} pct) "
+                       "-- count the bright cells here")
+-    axes[1].set_title(f"accepted ROIs outlined  n={n_keep} / {len(stat)} detected")
++    axes[1].set_title(f"{label} ROIs outlined  n={n_keep}")
+     for ax in axes[:2]:
+         ax.set_xlim(0, shape[1])
+         ax.set_ylim(shape[0], 0)
+@@ -239,22 +218,21 @@
+     fig.savefig(out / "fq1_rois.png", dpi=150)
+     plt.close(fig)
+     return {
+-        "n_detected": int(len(stat)),
+-        "n_accepted": int(keep.sum()),
++        "n_shown": int(keep.sum()),
++        "roi_set": label,
+         "median_roi_diameter_px": float(np.median(diam[keep])) if keep.any() else None,
+         "frac_roi_under_8px": float((diam[keep] < 8).mean()) if keep.any() else None,
+     }
+ 
+ 
+-def panel_range(ops, out: Path, bit_max: int):
++def panel_range(ops, plane: Path, out: Path, bit_max: int):
+     img = ops.get("meanImg")
+-    reg = ops.get("reg_file")
+     stats = {"source": None}
+-    if reg and Path(reg).exists():
+-        mm = np.memmap(
+-            reg, dtype=np.int16, mode="r",
+-            shape=(int(ops["nframes"]), int(ops["Ly"]), int(ops["Lx"])),
+-        )
++    try:
++        mm, _ = io.open_binary(plane, dict(ops))
++    except (FileNotFoundError, KeyError):
++        mm = None
++    if mm is not None:
+         idx = np.linspace(0, mm.shape[0] - 1, min(300, mm.shape[0]), dtype=int)
+         sample = np.asarray(mm[idx]).astype(np.float32)
+         del mm
+@@ -501,6 +479,9 @@
+     p.add_argument("--s2p-dir", type=Path, required=True, help="suite2p/plane0 directory")
+     p.add_argument("--fs", type=float, default=None, help="frame rate in Hz; resolved from --dataset when omitted")
+     p.add_argument("--dataset", type=Path, default=None, help="workspace dataset dir, used to read raw/metadata.yaml")
++    p.add_argument("--ledger", type=Path, default=None,
++                   help="frame_ledger.csv; found next to the plane when omitted. "
++                        "Without one the recording is treated as one acquisition")
+     p.add_argument("--out", type=Path, required=True)
+     p.add_argument("--neucoeff", type=float, default=0.7)
+     p.add_argument("--baseline-window-s", type=float, default=45.0)
+@@ -523,52 +504,41 @@
+     p.add_argument("--seed", type=int, default=0)
+     args = p.parse_args(argv)
+ 
+-    if args.fs is None:
+-        if args.dataset is None:
+-            print("ERROR: pass --fs or --dataset (to read raw/metadata.yaml)", file=sys.stderr)
+-            return 2
+-        sys.path.insert(0, str(Path(__file__).resolve().parent))
+-        from run_roi_suite2p import resolve_from_metadata
+-        info = resolve_from_metadata(args.dataset.expanduser().resolve() / "raw" / "metadata.yaml")
+-        args.fs = info.get("fs_hz")
+-        if args.fs is None:
+-            print("ERROR: frame rate not found in metadata.yaml", file=sys.stderr)
+-            return 2
+-        print(f"fs resolved from metadata: {args.fs}")
++    try:
++        args.fs = io.resolve_fs(args.dataset, args.fs)
++    except (ValueError, FileNotFoundError) as e:
++        print(f"ERROR: {e}", file=sys.stderr)
++        return 2
+ 
+     s2p = args.s2p_dir.expanduser().resolve()
+     out = args.out.expanduser().resolve()
+     out.mkdir(parents=True, exist_ok=True)
+ 
+-    F = np.load(s2p / "F.npy")
+-    Fneu = np.load(s2p / "Fneu.npy")
+-    stat = np.load(s2p / "stat.npy", allow_pickle=True)
+-    iscell = np.load(s2p / "iscell.npy")
+-    ops = {}
+-    for cand in ("reg_outputs.npy", "detect_outputs.npy", "ops.npy", "db.npy"):
+-        if (s2p / cand).exists():
+-            ops.update(np.load(s2p / cand, allow_pickle=True).item())
++    pl = io.load_plane(s2p, all_roi=args.all_roi)
++    ops = pl.ops
+     if not ops:
+-        print(f"WARNING: neither ops.npy nor db.npy in {s2p}; "
++        print(f"WARNING: no reg_outputs/ops/db in {s2p}; "
+               "mean image and binary-based panels will be skipped", file=sys.stderr)
+-
+-    keep = np.ones(F.shape[0], bool) if args.all_roi else iscell[:, 0].astype(bool)
+-    if keep.sum() < 5:
+-        print("FAIL: fewer than 5 accepted ROIs. Nothing to assess.")
++    if pl.n_roi < 5:
++        print("FAIL: fewer than 5 ROIs. Nothing to assess.")
+         return 1
+ 
+-    Fk = F[keep].astype(np.float32)
+-    Fnk = Fneu[keep].astype(np.float32)
++    Fk, Fnk = pl.F, pl.Fneu
+     n_roi, n_frames = Fk.shape
+     dur_min = n_frames / args.fs / 60.0
+-    print(f"ROIs {n_roi} ({'all' if args.all_roi else 'accepted'})   frames {n_frames}   {dur_min:.1f} min at {args.fs} Hz")
++    roi_set = "all" if args.all_roi else "accepted"
++    print(f"ROIs {n_roi} ({roi_set})   frames {n_frames}   {dur_min:.1f} min at {args.fs} Hz")
+ 
++    # Baselines are computed within each acquisition. A window spanning a join
++    # smears a brightness step between acquisitions into both of them.
++    segs = io.load_ledger(io.find_ledger(s2p, args.ledger) or s2p / "_none_", n_frames)
++    print(f"{len(segs)} acquisition(s); baseline computed within each")
+     win = int(round(args.baseline_window_s * args.fs))
+ 
+-    # traces
++    # traces: bias-corrected percentile baseline (ivcalc.traces)
+     Fc = Fk - args.neucoeff * Fnk
+-    d = dff(Fc, rolling_baseline(Fc, win, args.baseline_percentile)) * 100.0
+-    dn = dff(Fnk, rolling_baseline(Fnk, win, args.baseline_percentile)) * 100.0
++    d = traces.dff(Fc, traces.baseline_per_segment(Fc, segs, win, args.baseline_percentile))
++    dn = traces.dff(Fnk, traces.baseline_per_segment(Fnk, segs, win, args.baseline_percentile))
+     nu = nu_of(d, args.fs)
+ 
+     res = {
+@@ -577,9 +547,13 @@
+         "n_frames": int(n_frames),
+         "duration_min": float(dur_min),
+         "neucoeff": args.neucoeff,
++        "roi_set": roi_set,
++        "n_acquisitions": len(segs),
++        "baseline": "ivcalc.traces.baseline_per_segment (bias-corrected)",
+     }
+-    res["rois"] = panel_rois(ops, stat[keep], iscell[keep], out, clip=tuple(args.img_clip))
+-    res["detector_range"] = panel_range(ops, out, args.bit_max)
++    res["rois"] = panel_rois(ops, pl.stat, out, clip=tuple(args.img_clip),
++                             offset=pl.crop_offset, label=roi_set)
++    res["detector_range"] = panel_range(ops, s2p, out, args.bit_max)
+     res["nu"] = panel_nu(nu, out)
+     res["photostability"] = panel_stability(Fk, Fnk, args.fs, out)
+     res["signal_reality"] = panel_signal_reality(d, dn, nu, args.fs, out, args.tau, args.seed)
