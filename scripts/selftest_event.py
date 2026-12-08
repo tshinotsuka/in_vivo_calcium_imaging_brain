@@ -2,7 +2,7 @@
 import numpy as np
 import run_event_auc as E
 
-fs = 13.2908
+fs = 30.0
 rng = np.random.default_rng(0)
 
 # --- 1. AUC/min recovers a known injected area -----------------------------

@@ -1,7 +1,7 @@
 """Synthetic self-test: frame_clock edge detection and per-frame averaging."""
 import numpy as np, fig_roi_traces as G
 
-fs_rec, n_frames, fs_img = 5000.0, 400, 13.29
+fs_rec, n_frames, fs_img = 5000.0, 400, 30.0
 # square-wave frame clock with known edge times
 t = np.arange(int(n_frames/fs_img*fs_rec)+50)/fs_rec
 edges_true = np.arange(n_frames)/fs_img + 0.0137          # arbitrary head pad

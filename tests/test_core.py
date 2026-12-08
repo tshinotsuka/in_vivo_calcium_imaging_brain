@@ -8,7 +8,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from ivcalc import events, traces  # noqa: E402
 
-fs = 13.2908
+fs = 30.0
 CORE = {"rolling_baseline", "percentile_baseline", "fixed_baseline",
         "robust_sd", "roi_edge", "_z_of", "z_of", "dff", "auc_of",
         "matched_filter", "exp_smooth", "detect_events", "auc_per_min"}

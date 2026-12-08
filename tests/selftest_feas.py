@@ -3,7 +3,7 @@ and reject smooth noise, i.e. it must not depend on brain state."""
 import numpy as np
 import qc_feasibility as Q
 
-fs = 13.0
+fs = 30.0
 rng = np.random.default_rng(3)
 n_roi, n_t = 80, 8000
 tau_s = 0.27
