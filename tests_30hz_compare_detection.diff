@@ -1,0 +1,528 @@
+--- a/tests/test_core.py
++++ b/tests/test_core.py
+@@ -8,7 +8,7 @@
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+ from ivcalc import events, traces  # noqa: E402
+ 
+-fs = 13.2908
++fs = 30.0
+ CORE = {"rolling_baseline", "percentile_baseline", "fixed_baseline",
+         "robust_sd", "roi_edge", "_z_of", "z_of", "dff", "auc_of",
+         "matched_filter", "exp_smooth", "detect_events", "auc_per_min"}
+--- a/tests/selftest_feas.py
++++ b/tests/selftest_feas.py
+@@ -1,85 +1,85 @@
+-"""Synthetic self-test: the gate must accept DESYNCHRONISED real signal
+-and reject smooth noise, i.e. it must not depend on brain state."""
+-import numpy as np
+-import qc_feasibility as Q
+-
+-fs = 13.0
+-rng = np.random.default_rng(3)
+-n_roi, n_t = 80, 8000
+-tau_s = 0.27
+-
+-
+-def ca_traces(sync: float, seed: int):
+-    """Calcium-like traces: fast rise, slow decay. `sync` = shared event fraction."""
+-    r = np.random.default_rng(seed)
+-    kern = np.exp(-np.arange(0, 6 * tau_s * fs) / (tau_s * fs))
+-    kern[0] = 0.0
+-    kern[:2] = np.linspace(0, 1, 2)          # ~1 frame rise
+-    shared = np.zeros(n_t)
+-    shared[r.choice(n_t, 60, replace=False)] = 1.0
+-    out = np.empty((n_roi, n_t))
+-    for i in range(n_roi):
+-        own = np.zeros(n_t)
+-        own[r.choice(n_t, 60, replace=False)] = 1.0
+-        ev = sync * shared + (1 - sync) * own
+-        out[i] = 40 * np.convolve(ev, kern, mode="same") + r.normal(0, 3, n_t)
+-    return out
+-
+-
+-def smooth_noise(seed: int):
+-    """Gaussian noise low-passed to the SAME timescale as the calcium traces.
+-    Symmetric waveform: this is what the asymmetry test must reject."""
+-    from scipy.ndimage import gaussian_filter1d
+-    r = np.random.default_rng(seed)
+-    return gaussian_filter1d(r.normal(0, 20, (n_roi, n_t)), tau_s * fs, axis=1)
+-
+-
+-def gate(D, seed=0):
+-    r = np.random.default_rng(seed)
+-    sur = Q.phase_randomised(D, r)
+-    sk, sks = Q.skewness(D), Q.skewness(sur)
+-    frac = float((sk > np.percentile(sks, 99)).mean())
+-    ac = float(np.median(Q.autocorr_halfwidth(D, fs)))
+-    sync = float(np.median(Q.upper_offdiag(np.corrcoef(D))))
+-    return frac, ac, sync
+-
+-
+-print(f"{'case':28s} {'skew-frac':>10s} {'ac_hw(s)':>9s} {'sync r':>8s}   verdict")
+-results = {}
+-for label, D, expect in [
+-    ("synchronised Ca (deep)", ca_traces(0.9, 11), True),
+-    ("desynchronised Ca (awake)", ca_traces(0.0, 12), True),
+-    ("smooth noise, matched tau", smooth_noise(13), False),
+-]:
+-    frac, ac, sync = gate(D)
+-    ok = frac > 0.30 and ac > 3.0 / fs
+-    print(f"{label:28s} {frac:10.2f} {ac:9.2f} {sync:8.3f}   {'PASS' if ok else 'reject'}")
+-    assert ok == expect, (label, frac, ac)
+-    results[label] = sync
+-
+-# the decisive property: the gate is state-independent
+-assert results["desynchronised Ca (awake)"] < 0.05, results
+-print("\nPASS  desynchronised real signal accepted despite near-zero synchrony "
+-      f"(r = {results['desynchronised Ca (awake)']:+.3f})")
+-print("PASS  smooth noise with matched autocorrelation rejected")
+-
+-# --- phase randomisation preserves the spectrum ---------------------------
+-X = ca_traces(0.5, 21)
+-S = Q.phase_randomised(X, np.random.default_rng(0))
+-pr = np.abs(np.fft.rfft(X, axis=1)); ps = np.abs(np.fft.rfft(S, axis=1))
+-assert np.allclose(pr, ps, rtol=1e-5, atol=1e-5)
+-print("PASS  phase_randomised preserves the power spectrum exactly")
+-
+-# --- autocorr half-width sanity ------------------------------------------
+-white = np.random.default_rng(0).normal(0, 1, (20, 5000))
+-assert np.median(Q.autocorr_halfwidth(white, fs)) < 2.0 / fs
+-print("PASS  white noise decorrelates within one frame")
+-
+-# --- nu ---------------------------------------------------------------------
+-s = 4.0
+-exp = 0.6745 * s * np.sqrt(2) / np.sqrt(fs)
+-got = float(np.median(Q.nu_of(np.random.default_rng(0).normal(0, s, (100, 20000)), fs)))
+-assert abs(got - exp) / exp < 0.03
+-print(f"PASS  nu_of ({got:.3f} vs {exp:.3f})")
+-
+-print("\nALL PASS")
++"""Synthetic self-test: the gate must accept DESYNCHRONISED real signal
++and reject smooth noise, i.e. it must not depend on brain state."""
++import numpy as np
++import qc_feasibility as Q
++
++fs = 30.0
++rng = np.random.default_rng(3)
++n_roi, n_t = 80, 8000
++tau_s = 0.27
++
++
++def ca_traces(sync: float, seed: int):
++    """Calcium-like traces: fast rise, slow decay. `sync` = shared event fraction."""
++    r = np.random.default_rng(seed)
++    kern = np.exp(-np.arange(0, 6 * tau_s * fs) / (tau_s * fs))
++    kern[0] = 0.0
++    kern[:2] = np.linspace(0, 1, 2)          # ~1 frame rise
++    shared = np.zeros(n_t)
++    shared[r.choice(n_t, 60, replace=False)] = 1.0
++    out = np.empty((n_roi, n_t))
++    for i in range(n_roi):
++        own = np.zeros(n_t)
++        own[r.choice(n_t, 60, replace=False)] = 1.0
++        ev = sync * shared + (1 - sync) * own
++        out[i] = 40 * np.convolve(ev, kern, mode="same") + r.normal(0, 3, n_t)
++    return out
++
++
++def smooth_noise(seed: int):
++    """Gaussian noise low-passed to the SAME timescale as the calcium traces.
++    Symmetric waveform: this is what the asymmetry test must reject."""
++    from scipy.ndimage import gaussian_filter1d
++    r = np.random.default_rng(seed)
++    return gaussian_filter1d(r.normal(0, 20, (n_roi, n_t)), tau_s * fs, axis=1)
++
++
++def gate(D, seed=0):
++    r = np.random.default_rng(seed)
++    sur = Q.phase_randomised(D, r)
++    sk, sks = Q.skewness(D), Q.skewness(sur)
++    frac = float((sk > np.percentile(sks, 99)).mean())
++    ac = float(np.median(Q.autocorr_halfwidth(D, fs)))
++    sync = float(np.median(Q.upper_offdiag(np.corrcoef(D))))
++    return frac, ac, sync
++
++
++print(f"{'case':28s} {'skew-frac':>10s} {'ac_hw(s)':>9s} {'sync r':>8s}   verdict")
++results = {}
++for label, D, expect in [
++    ("synchronised Ca (deep)", ca_traces(0.9, 11), True),
++    ("desynchronised Ca (awake)", ca_traces(0.0, 12), True),
++    ("smooth noise, matched tau", smooth_noise(13), False),
++]:
++    frac, ac, sync = gate(D)
++    ok = frac > 0.30 and ac > 3.0 / fs
++    print(f"{label:28s} {frac:10.2f} {ac:9.2f} {sync:8.3f}   {'PASS' if ok else 'reject'}")
++    assert ok == expect, (label, frac, ac)
++    results[label] = sync
++
++# the decisive property: the gate is state-independent
++assert results["desynchronised Ca (awake)"] < 0.05, results
++print("\nPASS  desynchronised real signal accepted despite near-zero synchrony "
++      f"(r = {results['desynchronised Ca (awake)']:+.3f})")
++print("PASS  smooth noise with matched autocorrelation rejected")
++
++# --- phase randomisation preserves the spectrum ---------------------------
++X = ca_traces(0.5, 21)
++S = Q.phase_randomised(X, np.random.default_rng(0))
++pr = np.abs(np.fft.rfft(X, axis=1)); ps = np.abs(np.fft.rfft(S, axis=1))
++assert np.allclose(pr, ps, rtol=1e-5, atol=1e-5)
++print("PASS  phase_randomised preserves the power spectrum exactly")
++
++# --- autocorr half-width sanity ------------------------------------------
++white = np.random.default_rng(0).normal(0, 1, (20, 5000))
++assert np.median(Q.autocorr_halfwidth(white, fs)) < 2.0 / fs
++print("PASS  white noise decorrelates within one frame")
++
++# --- nu ---------------------------------------------------------------------
++s = 4.0
++exp = 0.6745 * s * np.sqrt(2) / np.sqrt(fs)
++got = float(np.median(Q.nu_of(np.random.default_rng(0).normal(0, s, (100, 20000)), fs)))
++assert abs(got - exp) / exp < 0.03
++print(f"PASS  nu_of ({got:.3f} vs {exp:.3f})")
++
++print("\nALL PASS")
+--- a/tests/selftest_fig.py
++++ b/tests/selftest_fig.py
+@@ -1,7 +1,7 @@
+ """Synthetic self-test: frame_clock edge detection and per-frame averaging."""
+ import numpy as np, fig_roi_traces as G
+ 
+-fs_rec, n_frames, fs_img = 5000.0, 400, 13.29
++fs_rec, n_frames, fs_img = 5000.0, 400, 30.0
+ # square-wave frame clock with known edge times
+ t = np.arange(int(n_frames/fs_img*fs_rec)+50)/fs_rec
+ edges_true = np.arange(n_frames)/fs_img + 0.0137          # arbitrary head pad
+--- a/scripts/selftest_event.py
++++ b/scripts/selftest_event.py
+@@ -2,7 +2,7 @@
+ import numpy as np
+ import run_event_auc as E
+ 
+-fs = 13.2908
++fs = 30.0
+ rng = np.random.default_rng(0)
+ 
+ # --- 1. AUC/min recovers a known injected area -----------------------------
+--- a/scripts/compare_detection.py
++++ b/scripts/compare_detection.py
+@@ -1,140 +1,179 @@
+-#!/usr/bin/env python
+-"""Compare every detection run under a dataset's work/ directory.
+-
+-Reads each ``work/s2p_*/roi_run_record.json``, optionally runs the feasibility
+-QC for runs that lack it, and prints one table plus a CSV.
+-
+-The column that decides the question is ``diam_px`` against ``soma_px``. A run
+-whose ROIs are far smaller than a cell body has found neuropil fragments, and
+-its ROI count is meaningless however large it is. A second check catches the
+-opposite failure: if the accepted ROIs would cover more of the field than a
+-plausible cell density allows, the detector is over-segmenting.
+-
+-Usage:
+-    python compare_detection.py <dataset_dir> [--soma-um 15] [--qc]
+-"""
+-
+-from __future__ import annotations
+-
+-import argparse
+-import csv
+-import json
+-import subprocess
+-import sys
+-from pathlib import Path
+-
+-
+-def load_qc(qc_json: Path) -> dict:
+-    try:
+-        return json.load(open(qc_json))
+-    except Exception:  # noqa: BLE001
+-        return {}
+-
+-
+-def main(argv=None) -> int:
+-    p = argparse.ArgumentParser(description="compare suite2p detection runs")
+-    p.add_argument("dataset", type=Path)
+-    p.add_argument("--soma-um", type=float, default=15.0)
+-    p.add_argument("--qc", action="store_true",
+-                   help="run qc_feasibility.py for any run that has no QC yet")
+-    p.add_argument("--qc-script", default="qc_feasibility.py")
+-    args = p.parse_args(argv)
+-
+-    D = args.dataset.expanduser().resolve()
+-    work = D / "work"
+-    runs = sorted(d for d in work.glob("s2p*") if (d / "roi_run_record.json").exists())
+-    if not runs:
+-        print(f"no runs with roi_run_record.json under {work}", file=sys.stderr)
+-        return 2
+-
+-    rows = []
+-    for r in runs:
+-        rec = json.load(open(r / "roi_run_record.json"))
+-        tag = r.name.replace("s2p_", "").replace("s2p", "default")
+-        qc_dir = work / f"qc_{r.name}"
+-        qc_json = qc_dir / "feasibility_summary.json"
+-
+-        if args.qc and not qc_json.exists():
+-            plane = r / "suite2p" / "plane0"
+-            print(f"running QC for {tag} ...")
+-            subprocess.run(
+-                [sys.executable, args.qc_script, "--s2p-dir", str(plane),
+-                 "--dataset", str(D), "--out", str(qc_dir)],
+-                capture_output=True, text=True,
+-            )
+-        q = load_qc(qc_json)
+-
+-        det = (rec.get("settings") or {}).get("detection", {})
+-        sp = det.get("sparsery_settings", {})
+-        cp = det.get("cellpose_settings", {})
+-        px = rec.get("pixel_size_um")
+-        ny, nx = rec.get("frame_shape_px", [0, 0])
+-
+-        n_acc = rec.get("n_roi_iscell") or 0
+-        diam = rec.get("median_roi_diameter_px") or (q.get("rois") or {}).get("median_roi_diameter_px")
+-        npix = rec.get("median_roi_npix")
+-        soma_px = (args.soma_um / px) if px else None
+-        coverage = (n_acc * npix / (ny * nx)) if (npix and ny and nx) else None
+-
+-        rows.append({
+-            "run": tag,
+-            "algo": det.get("algorithm"),
+-            "scale": sp.get("spatial_scale") if det.get("algorithm") == "sparsery" else cp.get("img"),
+-            "diameter_set": rec.get("diameter_px"),
+-            "thresh": det.get("threshold_scaling"),
+-            "n_detected": rec.get("n_roi_detected"),
+-            "n_accepted": n_acc,
+-            "diam_px": round(diam, 1) if diam else None,
+-            "npix": npix,
+-            "coverage": round(coverage, 2) if coverage else None,
+-            "nu": round((q.get("nu") or {}).get("median", float("nan")), 2) if q else None,
+-            "pairwise_r": round((q.get("brain_state") or {}).get("median_pairwise_corr", float("nan")), 3) if q else None,
+-            "peak_over_nu": round((q.get("transients") or {}).get("median_peak_over_nu", float("nan")), 1) if q else None,
+-        })
+-
+-    px = rows and json.load(open(runs[0] / "roi_run_record.json")).get("pixel_size_um")
+-    soma_px = (args.soma_um / px) if px else None
+-    soma_npix = 3.14159 * (soma_px / 2) ** 2 if soma_px else None
+-
+-    hdr = ["run", "algo", "scale", "diameter_set", "thresh", "n_detected",
+-           "n_accepted", "diam_px", "npix", "coverage", "nu", "pairwise_r", "peak_over_nu"]
+-    widths = {h: max(len(h), *(len(str(r.get(h))) for r in rows)) for h in hdr}
+-    print()
+-    if soma_px:
+-        print(f"pixel size {px:.3g} um/px -> a {args.soma_um:g} um soma is "
+-              f"{soma_px:.1f} px across, {soma_npix:.0f} px in area")
+-        print("diam_px near that value means somata; far below means fragments.")
+-        print("coverage = accepted ROIs x npix / frame area; above ~0.5 is implausible.")
+-    print()
+-    print("  ".join(h.ljust(widths[h]) for h in hdr))
+-    print("  ".join("-" * widths[h] for h in hdr))
+-    for r in rows:
+-        print("  ".join(str(r.get(h)).ljust(widths[h]) for h in hdr))
+-
+-    if soma_px:
+-        print()
+-        ok = [r for r in rows
+-              if r["diam_px"] and 0.6 * soma_px <= r["diam_px"] <= 1.6 * soma_px
+-              and (r["coverage"] or 0) < 0.5]
+-        if ok:
+-            best = max(ok, key=lambda r: r["n_accepted"])
+-            print(f"cell-body-sized and plausibly covered: "
+-                  f"{', '.join(r['run'] for r in ok)}")
+-            print(f"most ROIs among those: {best['run']} "
+-                  f"({best['n_accepted']} accepted, {best['diam_px']} px)")
+-        else:
+-            print("No run produced cell-body-sized ROIs at plausible coverage.")
+-            print("At this pixel size the somata may simply be too small to")
+-            print("segment; a higher zoom on the next acquisition is the lever.")
+-
+-    out = work / "detection_comparison.csv"
+-    with open(out, "w", newline="") as fh:
+-        w = csv.DictWriter(fh, fieldnames=hdr)
+-        w.writeheader()
+-        w.writerows(rows)
+-    print(f"\nwrote {out}")
+-    return 0
+-
+-
+-if __name__ == "__main__":
+-    raise SystemExit(main())
++#!/usr/bin/env python
++"""Compare every detection run under a dataset's work/ directory.
++
++Reads the run record each detection run leaves under ``work/s2p_*/`` --
++``series_run_record.json`` from run_suite2p_series.py, or
++``roi_run_record.json`` from the older run_roi_suite2p.py -- optionally runs
++the feasibility QC for runs that lack it, and prints one table plus a CSV.
++
++ROI size and count are measured from each run's own stat.npy rather than taken
++from the record, because the two writers record different fields and only one
++of them records ROI size at all. Measuring every run the same way is what makes
++the rows comparable.
++
++The column that decides the question is ``diam_px`` against ``soma_px``. A run
++whose ROIs are far smaller than a cell body has found neuropil fragments, and
++its ROI count is meaningless however large it is. A second check catches the
++opposite failure: if the accepted ROIs would cover more of the field than a
++plausible cell density allows, the detector is over-segmenting.
++
++Usage:
++    python compare_detection.py <dataset_dir> [--soma-um 15] [--qc]
++"""
++
++from __future__ import annotations
++
++import argparse
++import csv
++import json
++import subprocess
++import sys
++from pathlib import Path
++
++import numpy as np
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
++from ivcalc import io  # noqa: E402
++
++# newest writer first; a run directory holds one or the other
++RECORDS = ("series_run_record.json", "roi_run_record.json")
++
++
++def find_record(run_dir: Path):
++    for name in RECORDS:
++        f = run_dir / name
++        if f.exists():
++            return f
++    return None
++
++
++def roi_geometry(plane: Path, all_roi: bool):
++    """ROI count, median equivalent diameter and median npix, from stat.npy."""
++    pl = io.load_plane(plane, all_roi=all_roi)
++    npix = np.array([len(st["xpix"]) for st in pl.stat])
++    if npix.size == 0:
++        return 0, None, None
++    diam = 2 * np.sqrt(npix / np.pi)
++    return int(npix.size), float(np.median(diam)), int(np.median(npix))
++
++
++def load_qc(qc_json: Path) -> dict:
++    try:
++        return json.load(open(qc_json))
++    except Exception:  # noqa: BLE001
++        return {}
++
++
++def main(argv=None) -> int:
++    p = argparse.ArgumentParser(description="compare suite2p detection runs")
++    p.add_argument("dataset", type=Path)
++    p.add_argument("--soma-um", type=float, default=15.0)
++    p.add_argument("--qc", action="store_true",
++                   help="run qc_feasibility.py for any run that has no QC yet")
++    p.add_argument("--qc-script", type=Path,
++                   default=Path(__file__).resolve().parent / "qc_feasibility.py")
++    p.add_argument("--all-roi", action="store_true",
++                   help="count and measure every detected ROI, not only those the "
++                        "classifier accepts; passed on to the QC as well")
++    args = p.parse_args(argv)
++
++    D = args.dataset.expanduser().resolve()
++    work = D / "work"
++    runs = sorted(d for d in work.glob("s2p*") if find_record(d) is not None)
++    if not runs:
++        print(f"no runs with {' or '.join(RECORDS)} under {work}", file=sys.stderr)
++        return 2
++    roi_set = "all" if args.all_roi else "accepted"
++
++    rows = []
++    for r in runs:
++        rec = json.load(open(find_record(r)))
++        tag = r.name.replace("s2p_", "").replace("s2p", "default")
++        qc_dir = work / f"qc_{r.name}{'_all' if args.all_roi else ''}"
++        qc_json = qc_dir / "feasibility_summary.json"
++
++        if args.qc and not qc_json.exists():
++            plane = r / "suite2p" / "plane0"
++            print(f"running QC for {tag} ...")
++            cmd = [sys.executable, str(args.qc_script), "--s2p-dir", str(plane),
++                   "--dataset", str(D), "--out", str(qc_dir)]
++            if args.all_roi:
++                cmd.append("--all-roi")
++            res = subprocess.run(cmd, capture_output=True, text=True)
++            if res.returncode != 0:
++                print(f"  QC failed for {tag}:\n{res.stderr[-800:]}", file=sys.stderr)
++        q = load_qc(qc_json)
++
++        det = (rec.get("settings") or {}).get("detection", {})
++        sp = det.get("sparsery_settings", {})
++        cp = det.get("cellpose_settings", {})
++        px = rec.get("pixel_size_um")
++        ny, nx = rec.get("frame_shape_px", [0, 0])
++
++        n_acc, diam, npix = roi_geometry(r / "suite2p" / "plane0", args.all_roi)
++        soma_px = (args.soma_um / px) if px else None
++        coverage = (n_acc * npix / (ny * nx)) if (npix and ny and nx) else None
++
++        rows.append({
++            "run": tag,
++            "algo": det.get("algorithm"),
++            "scale": sp.get("spatial_scale") if det.get("algorithm") == "sparsery" else cp.get("img"),
++            "diameter_set": rec.get("diameter_px") or (rec.get("settings") or {}).get("diameter"),
++            "thresh": det.get("threshold_scaling"),
++            "n_detected": rec.get("n_roi_detected"),
++            "n_used": n_acc,
++            "diam_px": round(diam, 1) if diam else None,
++            "npix": npix,
++            "coverage": round(coverage, 2) if coverage else None,
++            "nu": round((q.get("nu") or {}).get("median", float("nan")), 2) if q else None,
++            "pairwise_r": round((q.get("brain_state") or {}).get("median_pairwise_corr", float("nan")), 3) if q else None,
++            "peak_over_nu": round((q.get("transients") or {}).get("median_peak_over_nu", float("nan")), 1) if q else None,
++        })
++
++    px = rows and json.load(open(find_record(runs[0]))).get("pixel_size_um")
++    soma_px = (args.soma_um / px) if px else None
++    soma_npix = 3.14159 * (soma_px / 2) ** 2 if soma_px else None
++
++    hdr = ["run", "algo", "scale", "diameter_set", "thresh", "n_detected",
++           "n_used", "diam_px", "npix", "coverage", "nu", "pairwise_r", "peak_over_nu"]
++    widths = {h: max(len(h), *(len(str(r.get(h))) for r in rows)) for h in hdr}
++    print()
++    if soma_px:
++        print(f"pixel size {px:.3g} um/px -> a {args.soma_um:g} um soma is "
++              f"{soma_px:.1f} px across, {soma_npix:.0f} px in area")
++        print("diam_px near that value means somata; far below means fragments.")
++        print(f"n_used = {roi_set} ROIs; coverage = n_used x npix / frame area; "
++              "above ~0.5 is implausible.")
++    print()
++    print("  ".join(h.ljust(widths[h]) for h in hdr))
++    print("  ".join("-" * widths[h] for h in hdr))
++    for r in rows:
++        print("  ".join(str(r.get(h)).ljust(widths[h]) for h in hdr))
++
++    if soma_px:
++        print()
++        ok = [r for r in rows
++              if r["diam_px"] and 0.6 * soma_px <= r["diam_px"] <= 1.6 * soma_px
++              and (r["coverage"] or 0) < 0.5]
++        if ok:
++            best = max(ok, key=lambda r: r["n_used"])
++            print(f"cell-body-sized and plausibly covered: "
++                  f"{', '.join(r['run'] for r in ok)}")
++            print(f"most ROIs among those: {best['run']} "
++                  f"({best['n_used']} {roi_set}, {best['diam_px']} px)")
++        else:
++            print("No run produced cell-body-sized ROIs at plausible coverage.")
++            print("At this pixel size the somata may simply be too small to")
++            print("segment; a higher zoom on the next acquisition is the lever.")
++
++    out = work / f"detection_comparison{'_all' if args.all_roi else ''}.csv"
++    with open(out, "w", newline="") as fh:
++        w = csv.DictWriter(fh, fieldnames=hdr)
++        w.writeheader()
++        w.writerows(rows)
++    print(f"\nwrote {out}")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
