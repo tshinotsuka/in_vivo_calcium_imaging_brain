@@ -22,7 +22,8 @@ Options:
     --fps             output frame rate (default 30)
     --interp          nearest (default; keeps source pixels visible) or bilinear
     --still           also write the first output frame as PNG
-    --mean            instead of a movie, one still of the mean of all frames
+    --mean            instead of a movie, one still: the mean image over the same
+                      time window (--start, --dur) in both datasets
                       (layout PNG + one PNG per panel at the same um/px)
 """
 
@@ -71,15 +72,15 @@ class Source:
             return self.mov.shape[0]
         return len(self.tif.pages) // self.nch
 
-    def mean_image(self, chunk=500):
-        """Mean of all frames, read in chunks. Suite2p's meanImg is used when present."""
-        if self.mov is not None and "meanImg" in getattr(self, "ops", {}):
-            return np.asarray(self.ops["meanImg"], np.float32), "Suite2p meanImg"
-        n = self.n_frames()
+    def mean_image(self, i0, i1, chunk=500):
+        """Mean of frames i0..i1-1, read in chunks."""
+        if i1 > self.n_frames():
+            raise SystemExit(f"{self.path}: window needs frame {i1 - 1}, "
+                             f"recording has {self.n_frames()}")
         acc = np.zeros(self.shape, np.float64)
-        for c in range(0, n, chunk):
-            acc += self.frames(c, min(c + chunk, n)).sum(axis=0, dtype=np.float64)
-        return (acc / n).astype(np.float32), "computed"
+        for c in range(i0, i1, chunk):
+            acc += self.frames(c, min(c + chunk, i1)).sum(axis=0, dtype=np.float64)
+        return (acc / (i1 - i0)).astype(np.float32)
 
 
 # ---------- drawing ----------
@@ -112,7 +113,7 @@ def label_block(src, n_px):
     shown = getattr(src, "rate", src.fs)
     rate = f"{src.fs:.1f} Hz"
     if getattr(src, "mean_note", None):
-        rate += f" (mean of {src.n_frames()} frames, {src.n_frames() / src.fs / 60:.1f} min)"
+        rate += f" (mean of {src.k} frames, {src.k / src.fs:.0f} s)"
     elif shown < src.fs - 1e-6:
         rate += f" (shown {shown:.1f} Hz)"
     return [src.label,
@@ -138,7 +139,7 @@ def main():
     ap.add_argument("--out", type=Path, default=Path("scan_compare.mp4"))
     ap.add_argument("--still", action="store_true")
     ap.add_argument("--mean", action="store_true",
-                    help="write one still of the mean of all frames instead of a movie "
+                    help="write one still of the mean over --start..--start+--dur instead of a movie "
                          "(PNG of the layout plus one PNG per panel)")
     ap.add_argument("--bin", type=int, default=3,
                     help="average every N source frames into one displayed frame (both panels "
@@ -172,10 +173,11 @@ def main():
     p_lo, p_hi = (float(v) for v in a.pct.split(","))
     for key, s in zip(("a", "b"), srcs):
         idx = np.floor(t_out * s.fs + 1e-9).astype(int)   # newest frame recorded by t
-        if a.mean:
-            img, how = s.mean_image()
-            clip, s.k, s.rate, s.mean_note = img[None], s.n_frames(), s.fs, how
-            i0, i1 = 0, s.n_frames()
+        if a.mean:                                     # same time window in both
+            i0 = int(round(a.start * s.fs))
+            i1 = int(round((a.start + a.dur) * s.fs))
+            clip = s.mean_image(i0, i1)[None]
+            s.k, s.rate, s.mean_note = i1 - i0, s.fs, f"frames {i0}..{i1 - 1}"
         elif a.bin > 1:                                      # non-overlapping blocks of N frames
             N = a.bin
             b = np.maximum((idx + 1) // N - 1, 0)          # newest block completed by t
@@ -211,7 +213,7 @@ def main():
             sample = clip[:: max(1, len(clip) // 50)]
             lo, hi = np.percentile(sample, [p_lo, p_hi])
         ranges.append((lo, hi))
-        what = (f"mean image of all {s.k} frames" if a.mean
+        what = (f"mean image of {s.k} frames" if a.mean
                 else f"display: mean of {s.k} frame(s), updates at {s.rate:.1f} Hz")
         print(f"{s.label}: {s.fs:.2f} Hz, frames {i0}..{i1 - 1}, {what}, "
               f"scale x{s.um / target_um:.3f}, range {lo:.0f}..{hi:.0f}")
@@ -269,7 +271,7 @@ def main():
             colorbar(draw, x + w + cb_gap, y, h, cb_w, lo, hi, a.gamma, small)
             x += slot + gap
         if a.mean:
-            note = "   mean of all frames"
+            note = f"   mean image of {a.dur:g} s (from t = {a.start:g} s)"
         elif a.bin > 1:
             note = f"   display: mean of every {a.bin} frames"
         elif a.tavg_s > 0:
