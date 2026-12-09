@@ -22,6 +22,8 @@ Options:
     --fps             output frame rate (default 30)
     --interp          nearest (default; keeps source pixels visible) or bilinear
     --still           also write the first output frame as PNG
+    --mean            instead of a movie, one still of the mean of all frames
+                      (layout PNG + one PNG per panel at the same um/px)
 """
 
 import argparse
@@ -49,6 +51,7 @@ class Source:
             self.mov = None
         else:
             ops = np.load(self.path / "ops.npy", allow_pickle=True).item()
+            self.ops = ops
             self.fs = float(fs or ops.get("fs") or 0)
             self.shape = (ops["Ly"], ops["Lx"])
             self.mov = np.memmap(self.path / "data.bin", dtype=np.int16, mode="r",
@@ -62,6 +65,21 @@ class Source:
             return np.asarray(self.mov[i0:i1], dtype=np.float32)
         idx = range(i0 * self.nch + self.ch, i1 * self.nch + self.ch, self.nch)
         return np.stack([self.tif.pages[i].asarray() for i in idx]).astype(np.float32)
+
+    def n_frames(self):
+        if self.mov is not None:
+            return self.mov.shape[0]
+        return len(self.tif.pages) // self.nch
+
+    def mean_image(self, chunk=500):
+        """Mean of all frames, read in chunks. Suite2p's meanImg is used when present."""
+        if self.mov is not None and "meanImg" in getattr(self, "ops", {}):
+            return np.asarray(self.ops["meanImg"], np.float32), "Suite2p meanImg"
+        n = self.n_frames()
+        acc = np.zeros(self.shape, np.float64)
+        for c in range(0, n, chunk):
+            acc += self.frames(c, min(c + chunk, n)).sum(axis=0, dtype=np.float64)
+        return (acc / n).astype(np.float32), "computed"
 
 
 # ---------- drawing ----------
@@ -92,7 +110,11 @@ def colorbar(draw, x, y, h, width, lo, hi, gamma, font):
 def label_block(src, n_px):
     fov = n_px[1] * src.um, n_px[0] * src.um
     shown = getattr(src, "rate", src.fs)
-    rate = f"{src.fs:.1f} Hz" + (f" (shown {shown:.1f} Hz)" if shown < src.fs - 1e-6 else "")
+    rate = f"{src.fs:.1f} Hz"
+    if getattr(src, "mean_note", None):
+        rate += f" (mean of {src.n_frames()} frames, {src.n_frames() / src.fs / 60:.1f} min)"
+    elif shown < src.fs - 1e-6:
+        rate += f" (shown {shown:.1f} Hz)"
     return [src.label,
             f"{rate}   {n_px[1]} x {n_px[0]} px",
             f"{src.um:.2f} um/px   FOV {fov[0]:.0f} x {fov[1]:.0f} um"]
@@ -115,6 +137,9 @@ def main():
     ap.add_argument("--scalebar-um", type=float, default=100.0)
     ap.add_argument("--out", type=Path, default=Path("scan_compare.mp4"))
     ap.add_argument("--still", action="store_true")
+    ap.add_argument("--mean", action="store_true",
+                    help="write one still of the mean of all frames instead of a movie "
+                         "(PNG of the layout plus one PNG per panel)")
     ap.add_argument("--bin", type=int, default=3,
                     help="average every N source frames into one displayed frame (both panels "
                          "use the same N, so noise drops equally and the speed ratio is kept); 1 = off")
@@ -138,6 +163,8 @@ def main():
             for k in ("a", "b")]
     target_um = min(s.um for s in srcs)          # finest pixel sets the screen scale
     t_out = a.start + np.arange(int(round(a.dur * a.fps))) / a.fps
+    if a.mean:
+        t_out = np.array([a.start])
 
     # load the clip of each source; display = causal running mean over the same
     # time window in both panels (single frames are shot-noise limited)
@@ -145,7 +172,11 @@ def main():
     p_lo, p_hi = (float(v) for v in a.pct.split(","))
     for key, s in zip(("a", "b"), srcs):
         idx = np.floor(t_out * s.fs + 1e-9).astype(int)   # newest frame recorded by t
-        if a.bin > 1:                                      # non-overlapping blocks of N frames
+        if a.mean:
+            img, how = s.mean_image()
+            clip, s.k, s.rate, s.mean_note = img[None], s.n_frames(), s.fs, how
+            i0, i1 = 0, s.n_frames()
+        elif a.bin > 1:                                      # non-overlapping blocks of N frames
             N = a.bin
             b = np.maximum((idx + 1) // N - 1, 0)          # newest block completed by t
             i0, i1 = b.min() * N, (b.max() + 1) * N
@@ -180,8 +211,9 @@ def main():
             sample = clip[:: max(1, len(clip) // 50)]
             lo, hi = np.percentile(sample, [p_lo, p_hi])
         ranges.append((lo, hi))
-        print(f"{s.label}: {s.fs:.2f} Hz, frames {i0}..{i1 - 1}, "
-              f"display: mean of {s.k} frame(s), updates at {s.rate:.1f} Hz, "
+        what = (f"mean image of all {s.k} frames" if a.mean
+                else f"display: mean of {s.k} frame(s), updates at {s.rate:.1f} Hz")
+        print(f"{s.label}: {s.fs:.2f} Hz, frames {i0}..{i1 - 1}, {what}, "
               f"scale x{s.um / target_um:.3f}, range {lo:.0f}..{hi:.0f}")
 
     # layout: panels side by side, bottom-aligned, text above
@@ -215,9 +247,9 @@ def main():
         import imageio_ffmpeg  # noqa: F401  (without it imageio silently picks another writer)
     except ImportError:
         raise SystemExit("imageio-ffmpeg is missing: pip install imageio-ffmpeg")
-    writer = imageio.get_writer(a.out, format="FFMPEG", fps=a.fps, codec="libx264", quality=None,
-                                macro_block_size=1,
-                                ffmpeg_params=["-preset", "veryfast", "-crf", "18"])
+    writer = None if a.mean else imageio.get_writer(
+        a.out, format="FFMPEG", fps=a.fps, codec="libx264", quality=None,
+        macro_block_size=1, ffmpeg_params=["-preset", "veryfast", "-crf", "18"])
     for n, t in enumerate(t_out):
         canvas = Image.new("L", (W, H), 0)
         draw = ImageDraw.Draw(canvas)
@@ -226,6 +258,9 @@ def main():
             frame = resample(to_uint8(clip[im[n]], lo, hi, a.gamma), s.um / target_um, a.interp)
             y = H - pad - h
             canvas.paste(Image.fromarray(frame), (x, y))
+            if a.mean and n == 0:                      # one file per panel, same um/px
+                tag = "".join(ch if ch.isalnum() else "_" for ch in s.label).strip("_")
+                Image.fromarray(frame).save(a.out.with_name(f"{a.out.stem}_{tag}.png"))
             for k, line in enumerate(label_block(s, s.shape)):
                 draw.text((x, y - text_h + 4 + (fsz + 6) * k), line, fill=255, font=font)
             draw.rectangle([x + w - bar_px - 10, y + h - 16, x + w - 10, y + h - 12], fill=255)
@@ -233,7 +268,9 @@ def main():
                       fill=255, font=small, anchor="mb")
             colorbar(draw, x + w + cb_gap, y, h, cb_w, lo, hi, a.gamma, small)
             x += slot + gap
-        if a.bin > 1:
+        if a.mean:
+            note = "   mean of all frames"
+        elif a.bin > 1:
             note = f"   display: mean of every {a.bin} frames"
         elif a.tavg_s > 0:
             note = f"   display: {a.tavg_s * 1000:.0f} ms running mean"
@@ -242,7 +279,14 @@ def main():
         note += f", gamma {a.gamma:g}" if a.gamma != 1 else ""
         note += f", blur {a.sigma_um:g} um" if a.sigma_um > 0 else ""
         note += "   |   colorbar: F (a.u.), own scale"
-        draw.text((pad, 6), f"t = {t - a.start:5.2f} s  (real time){note}", fill=255, font=font)
+        head = "" if a.mean else f"t = {t - a.start:5.2f} s  (real time)"
+        draw.text((pad, 6), f"{head}{note}".strip(), fill=255, font=font)
+        if a.mean:
+            canvas.save(a.out.with_suffix(".png"))
+            print(f"wrote {a.out.with_suffix('.png')} and one PNG per panel ({W} x {H} px)")
+            for s, (lo, hi) in zip(srcs, ranges):
+                print(f"  {s.label}: {s.mean_note}, display range {lo:.0f}..{hi:.0f}, gamma {a.gamma:g}")
+            return
         rgb = np.repeat(np.asarray(canvas)[..., None], 3, axis=2)
         writer.append_data(rgb)
         if n == 0 and a.still:
