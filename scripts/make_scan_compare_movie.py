@@ -135,7 +135,11 @@ def main():
     bar_px = round(a.scalebar_um / target_um)
 
     import imageio.v2 as imageio
-    writer = imageio.get_writer(a.out, fps=a.fps, codec="libx264", quality=None,
+    try:
+        import imageio_ffmpeg  # noqa: F401  (without it imageio silently picks another writer)
+    except ImportError:
+        raise SystemExit("imageio-ffmpeg is missing: pip install imageio-ffmpeg")
+    writer = imageio.get_writer(a.out, format="FFMPEG", fps=a.fps, codec="libx264", quality=None,
                                 macro_block_size=1,
                                 ffmpeg_params=["-preset", "veryfast", "-crf", "18"])
     for n, t in enumerate(t_out):
