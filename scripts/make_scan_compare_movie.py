@@ -73,14 +73,28 @@ def resample(img, factor, interp):
     return np.asarray(Image.fromarray(img).resize(size, mode))
 
 
-def to_uint8(img, lo, hi):
-    return (np.clip((img - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
+def to_uint8(img, lo, hi, gamma=1.0):
+    return (np.clip((img - lo) / (hi - lo), 0, 1) ** gamma * 255).astype(np.uint8)
+
+
+def colorbar(draw, x, y, h, width, lo, hi, gamma, font):
+    """Vertical bar: display level 255 at top, 0 at bottom; ticks in data units."""
+    for r in range(h):
+        draw.line([(x, y + r), (x + width - 1, y + r)], fill=round(255 * (1 - r / (h - 1))))
+    draw.rectangle([x, y, x + width - 1, y + h - 1], outline=128)
+    for frac in (1.0, 0.5, 0.0):                       # display level as a fraction
+        val = lo + (hi - lo) * frac ** (1.0 / gamma)   # data value at that level
+        ty = y + round((1 - frac) * (h - 1))
+        draw.line([(x + width, ty), (x + width + 4, ty)], fill=255)
+        draw.text((x + width + 7, ty), f"{val:.0f}", fill=255, font=font, anchor="lm")
 
 
 def label_block(src, n_px):
     fov = n_px[1] * src.um, n_px[0] * src.um
+    shown = getattr(src, "rate", src.fs)
+    rate = f"{src.fs:.1f} Hz" + (f" (shown {shown:.1f} Hz)" if shown < src.fs - 1e-6 else "")
     return [src.label,
-            f"{src.fs:.1f} Hz   {n_px[1]} x {n_px[0]} px",
+            f"{rate}   {n_px[1]} x {n_px[0]} px",
             f"{src.um:.2f} um/px   FOV {fov[0]:.0f} x {fov[1]:.0f} um"]
 
 
@@ -93,6 +107,7 @@ def main():
         ap.add_argument(f"--{k}-fs", type=float)
         ap.add_argument(f"--{k}-nch", type=int, default=1)
         ap.add_argument(f"--{k}-ch", type=int, default=0)
+        ap.add_argument(f"--{k}-range", help="display range 'lo,hi' in data units (default: auto)")
     ap.add_argument("--start", type=float, default=0.0, help="clip start, s")
     ap.add_argument("--dur", type=float, default=20.0, help="clip length, s")
     ap.add_argument("--fps", type=float, default=30.0)
@@ -100,7 +115,23 @@ def main():
     ap.add_argument("--scalebar-um", type=float, default=100.0)
     ap.add_argument("--out", type=Path, default=Path("scan_compare.mp4"))
     ap.add_argument("--still", action="store_true")
+    ap.add_argument("--bin", type=int, default=3,
+                    help="average every N source frames into one displayed frame (both panels "
+                         "use the same N, so noise drops equally and the speed ratio is kept); 1 = off")
+    ap.add_argument("--tavg-s", type=float, default=0.0,
+                    help="alternative: causal running mean over this many seconds; 0 = off")
+    ap.add_argument("--font-size", type=int, default=20)
+    ap.add_argument("--gamma", type=float, default=0.5,
+                    help="display gamma; 0.5 (square root) evens out shot noise across "
+                         "dim and bright regions; 1 = linear")
+    ap.add_argument("--sigma-um", type=float, default=0.0,
+                    help="spatial Gaussian blur for display, same physical width (um) in "
+                         "both panels; 0 = off")
+    ap.add_argument("--pct", default="0.5,99.7",
+                    help="auto range: low,high percentiles of the displayed frames")
     a = ap.parse_args()
+    if a.bin > 1 and a.tavg_s > 0:
+        raise SystemExit("use either --bin or --tavg-s, not both")
 
     srcs = [Source(getattr(a, k), getattr(a, f"{k}_um"), getattr(a, f"{k}_label"),
                    getattr(a, f"{k}_fs"), getattr(a, f"{k}_nch"), getattr(a, f"{k}_ch"))
@@ -108,31 +139,76 @@ def main():
     target_um = min(s.um for s in srcs)          # finest pixel sets the screen scale
     t_out = a.start + np.arange(int(round(a.dur * a.fps))) / a.fps
 
-    # load the clip of each source, contrast from its clip mean
+    # load the clip of each source; display = causal running mean over the same
+    # time window in both panels (single frames are shot-noise limited)
     clips, idx_maps, ranges = [], [], []
-    for s in srcs:
+    p_lo, p_hi = (float(v) for v in a.pct.split(","))
+    for key, s in zip(("a", "b"), srcs):
         idx = np.floor(t_out * s.fs + 1e-9).astype(int)   # newest frame recorded by t
-        i0, i1 = idx.min(), idx.max() + 1
-        clip = s.frames(i0, i1)
-        if len(clip) < i1 - i0:
-            raise SystemExit(f"{s.path}: clip runs past the end of the recording")
+        if a.bin > 1:                                      # non-overlapping blocks of N frames
+            N = a.bin
+            b = np.maximum((idx + 1) // N - 1, 0)          # newest block completed by t
+            i0, i1 = b.min() * N, (b.max() + 1) * N
+            raw = s.frames(i0, i1)
+            if len(raw) < i1 - i0:
+                raise SystemExit(f"{s.path}: clip runs past the end of the recording")
+            blocks = raw.reshape(-1, N, *raw.shape[1:]).mean(axis=1)
+            clip = blocks[b - b.min()]
+            s.k, s.rate = N, s.fs / N
+        else:
+          k = max(1, int(round(a.tavg_s * s.fs)))          # frames in the window
+          s.k, s.rate = k, s.fs
+          i0, i1 = max(0, idx.min() - k + 1), idx.max() + 1
+          raw = s.frames(i0, i1)
+          if len(raw) < i1 - i0:
+              raise SystemExit(f"{s.path}: clip runs past the end of the recording")
+          cs = np.cumsum(raw, axis=0, dtype=np.float64)
+          cs = np.concatenate([np.zeros((1, *raw.shape[1:])), cs])
+          j = idx - i0                                       # index of newest frame in raw
+          lo_j = np.maximum(j - k + 1, 0)
+          clip = ((cs[j + 1] - cs[lo_j]) / (j + 1 - lo_j)[:, None, None]).astype(np.float32)
+        if a.sigma_um > 0:                             # same blur in um, so in px it differs
+            from scipy.ndimage import gaussian_filter
+            sp = a.sigma_um / s.um
+            clip = gaussian_filter(clip, sigma=(0, sp, sp))
         clips.append(clip)
-        idx_maps.append(idx - i0)
-        lo, hi = np.percentile(clip.mean(0), [1, 99.7])
+        idx_maps.append(np.arange(len(t_out)))
+        user = getattr(a, f"{key}_range")
+        if user:
+            lo, hi = (float(v) for v in user.split(","))
+        else:                                          # each panel on its own scale
+            sample = clip[:: max(1, len(clip) // 50)]
+            lo, hi = np.percentile(sample, [p_lo, p_hi])
         ranges.append((lo, hi))
-        print(f"{s.label}: {s.fs:.2f} Hz, frames {i0}..{i1 - 1} "
-              f"({i1 - i0} source frames for {len(t_out)} output frames), "
-              f"scale x{s.um / target_um:.3f}")
+        print(f"{s.label}: {s.fs:.2f} Hz, frames {i0}..{i1 - 1}, "
+              f"display: mean of {s.k} frame(s), updates at {s.rate:.1f} Hz, "
+              f"scale x{s.um / target_um:.3f}, range {lo:.0f}..{hi:.0f}")
 
     # layout: panels side by side, bottom-aligned, text above
     sizes = [(round(s.shape[0] * s.um / target_um), round(s.shape[1] * s.um / target_um))
              for s in srcs]
-    gap, text_h, pad = 40, 70, 20
-    H = max(h for h, _ in sizes) + text_h + 2 * pad
-    W = sum(w for _, w in sizes) + gap + 2 * pad
-    H, W = -(-H // 16) * 16, -(-W // 16) * 16          # H.264 likes multiples of 16
-    font = ImageFont.load_default()
+    fsz = a.font_size
+    gap, text_h, pad = 40, 3 * (fsz + 6) + 10, 20
+    top = fsz + 14
+    H = max(h for h, _ in sizes) + text_h + 2 * pad + top
+    H = -(-H // 16) * 16                                # H.264 likes multiples of 16
+    try:
+        font = ImageFont.load_default(size=fsz)
+    except TypeError:                                   # Pillow < 10.1
+        font = ImageFont.load_default()
+    try:
+        small = ImageFont.load_default(size=round(fsz * 0.8))
+    except TypeError:
+        small = font
     bar_px = round(a.scalebar_um / target_um)
+    cb_gap, cb_w = 8, 14
+    tick_w = [int(max(small.getlength(f"{v:.0f}") for v in r)) + 12 for r in ranges]
+    # each slot: image + colorbar + tick labels, or the longest label line if wider
+    slots = [max(w + cb_gap + cb_w + tw,
+                 int(max(font.getlength(l) for l in label_block(s, s.shape))) + 4)
+             for s, (_, w), tw in zip(srcs, sizes, tick_w)]
+    W = sum(slots) + gap + 2 * pad
+    W = -(-W // 16) * 16
 
     import imageio.v2 as imageio
     try:
@@ -146,16 +222,27 @@ def main():
         canvas = Image.new("L", (W, H), 0)
         draw = ImageDraw.Draw(canvas)
         x = pad
-        for s, clip, im, (lo, hi), (h, w) in zip(srcs, clips, idx_maps, ranges, sizes):
-            frame = resample(to_uint8(clip[im[n]], lo, hi), s.um / target_um, a.interp)
+        for s, clip, im, (lo, hi), (h, w), slot in zip(srcs, clips, idx_maps, ranges, sizes, slots):
+            frame = resample(to_uint8(clip[im[n]], lo, hi, a.gamma), s.um / target_um, a.interp)
             y = H - pad - h
             canvas.paste(Image.fromarray(frame), (x, y))
             for k, line in enumerate(label_block(s, s.shape)):
-                draw.text((x, y - text_h + 4 + 18 * k), line, fill=255, font=font)
+                draw.text((x, y - text_h + 4 + (fsz + 6) * k), line, fill=255, font=font)
             draw.rectangle([x + w - bar_px - 10, y + h - 16, x + w - 10, y + h - 12], fill=255)
-            x += w + gap
-        draw.text((pad, 4), f"t = {t - a.start:5.2f} s   (real time)", fill=255, font=font)
-        draw.text((W - pad - 140, 4), f"bar = {a.scalebar_um:.0f} um", fill=255, font=font)
+            draw.text((x + w - 10 - bar_px / 2, y + h - 20), f"{a.scalebar_um:.0f} um",
+                      fill=255, font=small, anchor="mb")
+            colorbar(draw, x + w + cb_gap, y, h, cb_w, lo, hi, a.gamma, small)
+            x += slot + gap
+        if a.bin > 1:
+            note = f"   display: mean of every {a.bin} frames"
+        elif a.tavg_s > 0:
+            note = f"   display: {a.tavg_s * 1000:.0f} ms running mean"
+        else:
+            note = ""
+        note += f", gamma {a.gamma:g}" if a.gamma != 1 else ""
+        note += f", blur {a.sigma_um:g} um" if a.sigma_um > 0 else ""
+        note += "   |   colorbar: F (a.u.), own scale"
+        draw.text((pad, 6), f"t = {t - a.start:5.2f} s  (real time){note}", fill=255, font=font)
         rgb = np.repeat(np.asarray(canvas)[..., None], 3, axis=2)
         writer.append_data(rgb)
         if n == 0 and a.still:
