@@ -7,11 +7,13 @@ Steps, as in the README example (github.com/MouseLand/rastermap):
     X_embedding = zscore(utils.bin1d(spks[isort], bin_size=25, axis=0), axis=1)
     imshow(X_embedding, vmin=0, vmax=1.5, cmap="gray_r")
 
-Only departures from the README, both forced by the data size:
+Departures from the README, all because one mouse has ~100-300 ROIs, not thousands:
     n_PCs       min(200, n_ROIs - 1)   (cannot exceed the number of ROIs)
     n_clusters  None when there are fewer than 200 ROIs (each ROI sorted on its
                 own; clustering 100 clusters out of ~150 ROIs is not meaningful),
                 otherwise 100 as in the README
+    display     every ROI on its own row (--bin-size 1); the README averages
+                25 neurons per row, which suits thousands of neurons
 Every value used is written to rastermap.json.
 
 Input: spks.npy from Suite2p deconvolution (all ROIs, iscell is not applied).
@@ -24,7 +26,7 @@ Outputs in <dataset>/results/rastermap/:
 
 Usage:
     python scripts/run_rastermap.py <dataset_dir> --spks <plane folder with spks.npy>
-        [--run s2p_series] [--bin-size 25]
+        [--run s2p_series] [--bin-size 1]
 """
 
 import argparse
@@ -45,8 +47,9 @@ def main():
     ap.add_argument("--spks", type=Path, required=True,
                     help="spks.npy or the plane folder that holds it")
     ap.add_argument("--run", default="s2p_series", help="Suite2p series folder for stat/ops")
-    ap.add_argument("--bin-size", type=int, default=25,
-                    help="ROIs per row of X_embedding (README: 25)")
+    ap.add_argument("--bin-size", type=int, default=1,
+                    help="ROIs per row of the display; 1 = every ROI on its own row "
+                         "(README uses 25 for thousands of neurons)")
     ap.add_argument("--fs", type=float)
     ap.add_argument("--out", type=Path)
     a = ap.parse_args()
@@ -91,8 +94,9 @@ def main():
     model = Rastermap(**params).fit(spks)
     isort = np.asarray(model.isort)
     emb = np.asarray(model.embedding).ravel()
-    bs = max(1, min(a.bin_size, N // 4))
-    X_embedding = zscore(utils.bin1d(spks[isort], bin_size=bs, axis=0), axis=1)
+    bs = max(1, a.bin_size)
+    X_embedding = (spks[isort] if bs == 1
+                   else zscore(utils.bin1d(spks[isort], bin_size=bs, axis=0), axis=1))
 
     fig, ax = plt.subplots(figsize=(16, 6))
     ax.imshow(X_embedding, vmin=0, vmax=1.5, cmap="gray_r", aspect="auto",
@@ -103,7 +107,7 @@ def main():
         ax.text(0.5 * (edges[j] + edges[j + 1]) / fs, 1.005, nm, ha="center", va="bottom",
                 transform=ax.get_xaxis_transform(), fontsize=9)
     ax.set_xlabel("time (s)")
-    ax.set_ylabel(f"ROI bins ({bs} ROIs each), Rastermap order")
+    ax.set_ylabel("ROIs, Rastermap order" if bs == 1 else f"ROI bins ({bs} ROIs each), Rastermap order")
     ax.set_title(f"{a.dataset.name}   {N} ROIs, Suite2p spks, zscore, Rastermap "
                  f"(locality 0.75, time_lag_window 5)", fontsize=10, loc="left", pad=18)
     fig.savefig(out / "rastermap.png", dpi=120, bbox_inches="tight")
