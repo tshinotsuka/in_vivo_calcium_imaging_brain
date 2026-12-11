@@ -14,6 +14,9 @@ Departures from the README, all because one mouse has ~100-300 ROIs, not thousan
                 otherwise 100 as in the README
     display     every ROI on its own row (--bin-size 1); the README averages
                 25 neurons per row, which suits thousands of neurons
+    time_bin    10 frames (Rastermap's own parameter): our 30 Hz single-plane
+                data is ~10x the rate of the README's ~3 Hz recordings, where
+                time_lag_window=5 bins spans ~1.7 s; the display uses the same bins
 Every value used is written to rastermap.json.
 
 Input: spks.npy from Suite2p deconvolution (all ROIs, iscell is not applied).
@@ -50,6 +53,9 @@ def main():
     ap.add_argument("--bin-size", type=int, default=1,
                     help="ROIs per row of the display; 1 = every ROI on its own row "
                          "(README uses 25 for thousands of neurons)")
+    ap.add_argument("--time-bin", type=int, default=10,
+                    help="Rastermap's own time_bin (frames averaged before sorting); 10 at "
+                         "30 Hz gives ~3 Hz, the rate of the README's example recordings")
     ap.add_argument("--fs", type=float)
     ap.add_argument("--out", type=Path)
     a = ap.parse_args()
@@ -89,7 +95,7 @@ def main():
     spks = np.nan_to_num(spks)                     # an all-zero ROI gives NaN after zscore
     params = dict(n_PCs=int(min(200, N - 1)),
                   n_clusters=None if N < 200 else 100,
-                  locality=0.75, time_lag_window=5)
+                  locality=0.75, time_lag_window=5, time_bin=a.time_bin)
     print(f"{N} ROIs x {T} frames; Rastermap {params}")
     model = Rastermap(**params).fit(spks)
     isort = np.asarray(model.isort)
@@ -97,10 +103,15 @@ def main():
     bs = max(1, a.bin_size)
     X_embedding = (spks[isort] if bs == 1
                    else zscore(utils.bin1d(spks[isort], bin_size=bs, axis=0), axis=1))
+    # display in the same time bins Rastermap sorted on (54000 frames cannot be
+    # drawn one per pixel; without this, imshow skips most frames)
+    tb = max(1, a.time_bin)
+    nt = X_embedding.shape[1] // tb
+    X_embedding = X_embedding[:, : nt * tb].reshape(X_embedding.shape[0], nt, tb).mean(axis=2)
 
     fig, ax = plt.subplots(figsize=(16, 6))
     ax.imshow(X_embedding, vmin=0, vmax=1.5, cmap="gray_r", aspect="auto",
-              extent=[0, T / fs, X_embedding.shape[0], 0], interpolation="nearest")
+              extent=[0, nt * tb / fs, X_embedding.shape[0], 0], interpolation="antialiased")
     for b in edges[1:-1] / fs:
         ax.axvline(b, color="tab:red", lw=0.8)
     for j, nm in enumerate(names):
@@ -109,7 +120,7 @@ def main():
     ax.set_xlabel("time (s)")
     ax.set_ylabel("ROIs, Rastermap order" if bs == 1 else f"ROI bins ({bs} ROIs each), Rastermap order")
     ax.set_title(f"{a.dataset.name}   {N} ROIs, Suite2p spks, zscore, Rastermap "
-                 f"(locality 0.75, time_lag_window 5)", fontsize=10, loc="left", pad=18)
+                 f"(locality 0.75, time_lag_window 5, time_bin {a.time_bin} = {a.time_bin / fs:.2f} s)", fontsize=10, loc="left", pad=18)
     fig.savefig(out / "rastermap.png", dpi=120, bbox_inches="tight")
     plt.close(fig)
 
@@ -140,7 +151,7 @@ def main():
     (out / "rastermap.json").write_text(json.dumps({
         "spks": str(sp), "n_rois": N, "n_frames": T, "fs": fs,
         "preprocessing": "scipy.stats.zscore(spks, axis=1)",
-        "rastermap": params, "X_embedding_bin_size": bs,
+        "rastermap": params, "X_embedding_bin_size": bs, "display_time_bin_frames": tb,
     }, indent=2))
     print(f"wrote rastermap.png, rastermap_map.png, rastermap_sort.csv, rastermap.json in {out}")
 
