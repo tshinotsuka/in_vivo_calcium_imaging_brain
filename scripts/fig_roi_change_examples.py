@@ -40,8 +40,13 @@ Measures (--metric):
   spks   mean Suite2p spks / mean F0 per run (needs --spks)
   rate   events per second per run from caiman_events.py (needs --events)
 
-With --events the event onsets are drawn as ticks under each dF/F trace and
-the run's event rate is written above it, whatever --metric is.
+With --events (caiman_events.py output) each ROI also gets:
+  - the CaImAn denoised trace c (black) over dF/F,
+  - a row with the deconvolved activity s (OASIS, dF/F units) and event onsets,
+  - two zoomed windows (--zoom-s seconds, full frame rate, no binning) from
+    the reference run and the last comparison run (--zoom-runs), so that the
+    fit of c and the events can be checked against single transients,
+and the run's event rate is written above the trace, whatever --metric is.
 
 Outputs: <dataset>/results/roi_change_examples/<dff>_<metric>_ref<r>.png/.pdf
 and _selected.csv (ROI, group, score, per-run values).
@@ -101,6 +106,11 @@ def main(argv=None) -> int:
     ap.add_argument("--dff", default="dff_acquisition_maximin_r0.7")
     ap.add_argument("--metric", choices=("dff", "dF", "spks", "rate"), default="dff")
     ap.add_argument("--events", type=Path, help="caiman_events.py output folder")
+    ap.add_argument("--zoom-s", type=float, default=60.0, help="length of the zoom windows (s)")
+    ap.add_argument("--zoom-runs", help="two runs for the zoom windows, e.g. 1,5 "
+                                        "(default: reference and last comparison run)")
+    ap.add_argument("--zoom-at", type=float, default=0.5,
+                    help="where in the run the zoom window sits, 0 = start, 1 = end")
     ap.add_argument("--spks", type=Path, help="spks.npy or its folder (for --metric spks)")
     ap.add_argument("--ref-run", type=int, default=1)
     ap.add_argument("--post", help="comparison runs, e.g. 2-6 or 4,5,6 (default: all but ref)")
@@ -138,9 +148,11 @@ def main(argv=None) -> int:
     img = np.asarray(ops["meanImg"], dtype=float)
 
     f0_run = per_run_mean(f0, edges)
-    rate = ev_by_roi = None
+    rate = ev_by_roi = Cc = Ss = None
     if a.events:
         rate = np.load(a.events / "rate.npy")
+        Cc = np.load(a.events / "c.npy", mmap_mode="r")
+        Ss = np.load(a.events / "s.npy", mmap_mode="r")
         ev = np.genfromtxt(a.events / "events.csv", delimiter=",", names=True)
         ev_by_roi = {}
         for r_, fr in zip(ev["roi"].astype(int), ev["frame"].astype(int)):
@@ -213,11 +225,25 @@ def main(argv=None) -> int:
     colors = {"decreased": "#2166ac", "low": "#2166ac", "unchanged": "0.35",
               "increased": "#b2182b", "high": "#b2182b", "chosen": "k"}
 
-    fig = plt.figure(figsize=(11, 1.75 * len(rows) + 0.6))
+    zr = ([int(x) - 1 for x in a.zoom_runs.split(",")][:2] if a.zoom_runs
+          else [ref, post[-1]])
+    zl = int(round(a.zoom_s * fs))
+    zwin = []
+    for k in zr:
+        s0, s1 = edges[k], edges[k + 1]
+        st_ = int(s0 + max(0, (s1 - s0 - zl)) * min(max(a.zoom_at, 0), 1))
+        zwin.append((k, st_, min(st_ + zl, s1)))
+    has_ev = Cc is not None
+    ncol = 4 if has_ev else 2
+    wr = [1, 7, 2.2, 2.2] if has_ev else [1, 9]
+    hr = [2.2, 0.8, 0.9] if has_ev else [2.2, 1]
+
+    fig = plt.figure(figsize=(14 if has_ev else 11, (2.1 if has_ev else 1.75) * len(rows) + 0.6))
     outer = fig.add_gridspec(len(rows), 1, hspace=0.55)
+    last_axes = []
     for i, (g, r) in enumerate(rows):
-        gs = outer[i].subgridspec(2, 2, width_ratios=[1, 9], height_ratios=[2.2, 1],
-                                  hspace=0.08, wspace=0.03)
+        gs = outer[i].subgridspec(len(hr), ncol, width_ratios=wr, height_ratios=hr,
+                                  hspace=0.08, wspace=0.06)
         s = stat[r]
         cy, cx = int(s["med"][0]), int(s["med"][1])
         y0, x0 = max(cy - half, 0), max(cx - half, 0)
@@ -236,44 +262,89 @@ def main(argv=None) -> int:
                       + (f" (p{pct_rank[r]:.0f})" if r in pct_rank else ""),
                       fontsize=7, color=colors[g])
 
+        y_dff = np.asarray(dff[r], float)
         axt = fig.add_subplot(gs[0, 1])
-        axt.plot(t, binned(np.asarray(dff[r], float), kb), lw=0.4, color=colors[g])
+        axt.plot(t, binned(y_dff, kb), lw=0.4, color=colors[g])
+        if has_ev:
+            axt.plot(t, binned(np.asarray(Cc[r], float) * 100, kb), lw=0.5, color="k", alpha=0.8)
         for k in range(n_run):
             s0, s1 = edges[k] / fs, edges[k + 1] / fs
             if k == ref:
                 axt.axvspan(s0, s1, color="0.92", zorder=0)
-            axt.hlines(dff_run[r, k], s0, s1, color="k", lw=0.9, zorder=3)
+            axt.hlines(dff_run[r, k], s0, s1, color="k", lw=0.9, zorder=3, ls="--" if has_ev else "-")
             if k:
                 axt.axvline(s0, color="0.5", lw=0.5, ls=":")
+        for k, a0, a1 in zwin:
+            axt.axvspan(a0 / fs, a1 / fs, color="#ffd200", alpha=0.35, zorder=0)
         axt.set_xlim(0, T / fs)
         axt.set_ylabel("dF/F %", fontsize=6)
         txt = "  ".join(f"r{k + 1} {dff_run[r, k]:.0f}%/F0 {f0_run[r, k] / max(f0_run[r, ref], 1e-9):.2f}"
                         + (f"/{rate[r, k]:.2f}Hz" if rate is not None else "")
                         for k in range(n_run))
-        if ev_by_roi is not None and r in ev_by_roi:
-            lo_ = axt.get_ylim()[0]
-            axt.plot(np.asarray(ev_by_roi[r]) / fs, np.full(len(ev_by_roi[r]), lo_),
-                     "|", ms=4, mew=0.5, color="k", clip_on=False)
         axt.set_title(txt, fontsize=6, loc="left")
         axt.tick_params(labelbottom=False, labelsize=6)
+        panels = [axt]
 
-        axf = fig.add_subplot(gs[1, 1], sharex=axt)
+        if has_ev:
+            y_s = np.asarray(Ss[r], float) * 100
+            axs = fig.add_subplot(gs[1, 1], sharex=axt)
+            nb = T // kb
+            sb = y_s[: nb * kb].reshape(nb, kb).sum(1) if kb > 1 else y_s
+            axs.vlines(t, 0, sb, lw=0.5, color=colors[g])
+            if r in ev_by_roi:
+                axs.plot(np.asarray(ev_by_roi[r]) / fs, np.full(len(ev_by_roi[r]), -0.08 * max(sb.max(), 1e-9)),
+                         "|", ms=3, mew=0.4, color="k", clip_on=False)
+            for k in range(1, n_run):
+                axs.axvline(edges[k] / fs, color="0.5", lw=0.5, ls=":")
+            axs.set_ylabel("s (%)", fontsize=6)
+            axs.tick_params(labelbottom=False, labelsize=6)
+            panels.append(axs)
+            frow = 2
+        else:
+            frow = 1
+
+        axf = fig.add_subplot(gs[frow, 1], sharex=axt)
         axf.plot(t, binned(np.asarray(F[r], float), kb), lw=0.4, color="0.6")
         axf.plot(t, binned(np.asarray(f0[r], float), kb), lw=0.8, color="k")
         for k in range(1, n_run):
             axf.axvline(edges[k] / fs, color="0.5", lw=0.5, ls=":")
         axf.set_ylabel("F, F0", fontsize=6)
         axf.tick_params(labelsize=6, labelbottom=(i == len(rows) - 1))
-        for ax in (axt, axf):
+        panels.append(axf)
+
+        if has_ev:
+            zax = []
+            for j, (k, a0, a1) in enumerate(zwin):
+                tz = np.arange(a0, a1) / fs
+                az = fig.add_subplot(gs[0:2, 2 + j])
+                yz = y_dff[a0:a1]
+                az.plot(tz, yz, lw=0.4, color=colors[g])
+                az.plot(tz, np.asarray(Cc[r, a0:a1], float) * 100, lw=0.6, color="k")
+                ev = [f for f in ev_by_roi.get(r, []) if a0 <= f < a1]
+                lo = np.nanmin(yz) if yz.size else 0
+                az.plot(np.asarray(ev) / fs, np.full(len(ev), lo), "|", ms=5, mew=0.6, color="k")
+                az.set_title(f"run {k + 1}: {len(ev)} events in {(a1 - a0) / fs:.0f} s", fontsize=6)
+                az.tick_params(labelsize=5)
+                zax.append(az)
+                panels.append(az)
+            ymin = min(ax_.get_ylim()[0] for ax_ in zax)
+            ymax = max(ax_.get_ylim()[1] for ax_ in zax)
+            for ax_ in zax:
+                ax_.set_ylim(ymin, ymax)
+            zax[1].tick_params(labelleft=False)
+        for ax in panels:
             for side in ("top", "right"):
                 ax.spines[side].set_visible(False)
-    fig.axes[-1].set_xlabel("time (s)")
+        last_axes = [axf]
+    last_axes[0].set_xlabel("time (s)")
     fig.suptitle(f"{a.dataset.name}   {a.dff}   change score = {label} in runs "
                  f"{','.join(str(k + 1) for k in post)} / run {a.ref_run}   "
                  + (f"groups: median of ratio<1 ({len(down)} ROIs), closest to 1, median of ratio>1 ({len(up)} ROIs)   "
                     if a.select == "side" else f"groups near p{a.low:g}, ratio 1, p{a.high:g}   ")
                  + f"display bins {kb / fs:.2f} s   "
-                 "black line = run mean;  bottom: F grey, F0 black",
+                 + ("dashed = run mean of dF/F; black = CaImAn c; s = OASIS activity; yellow = zoom;  "
+                    if has_ev else "black line = run mean;  ")
+                 + "bottom: F grey, F0 black",
                  fontsize=7, x=0.01, ha="left")
 
     out = a.out or (a.dataset / "results" / "roi_change_examples")
