@@ -24,7 +24,12 @@ Rows of the figure (one per measure that is available):
                 optical gain change (scattering, excitation) raises Fneu as much
                 as F0; a change inside the cells raises F0 more than Fneu.
 
-No threshold is applied anywhere (Suite2p advises against thresholding spks),
+  event rate    events per second in each run from caiman_events.py (CaImAn
+                constrained AR(2) OASIS on dF/F), with --events.
+
+--rows chooses which of these to draw, e.g. --rows "mean dF/F,event rate".
+
+Apart from the event rate, no threshold is applied (Suite2p advises against thresholding spks),
 so there is no event rate in Hz here. ROIs whose reference value is <= 0 are
 drawn grey. All ROIs are drawn (iscell is not applied), as in the rest of the
 pipeline.
@@ -68,6 +73,9 @@ def main(argv=None) -> int:
     ap.add_argument("--spks", type=Path,
                     help="spks.npy or the folder holding it (from run_suite2p_spikes.py); "
                          "omit to skip the spks row")
+    ap.add_argument("--events", type=Path,
+                    help="caiman_events.py output folder (with rate.npy) for the event-rate row")
+    ap.add_argument("--rows", help='comma-separated row names to draw, e.g. "mean dF/F,event rate"')
     ap.add_argument("--ref-run", type=int, default=1, help="reference acquisition (1-based)")
     ap.add_argument("--max-fold", type=float, default=2.0,
                     help="colour scale runs from 1/max-fold to max-fold")
@@ -115,6 +123,18 @@ def main(argv=None) -> int:
         measures["F0"] = f0_run
         if (plane / "Fneu.npy").exists():
             measures["Fneu"] = per_run_mean(np.load(plane / "Fneu.npy", mmap_mode="r"), edges)
+
+    if a.events:
+        rate = np.load(a.events / "rate.npy")
+        if rate.shape != (N, n_run):
+            raise SystemExit(f"rate.npy {rate.shape}, expected {(N, n_run)}")
+        measures["event rate"] = rate
+    if a.rows:
+        want = [x.strip() for x in a.rows.split(",")]
+        missing = [w for w in want if w not in measures]
+        if missing:
+            raise SystemExit(f"--rows: {missing} not available; have {list(measures)}")
+        measures = {w: measures[w] for w in want}
 
     ratios = {}
     for name, v in measures.items():
@@ -184,7 +204,8 @@ def main(argv=None) -> int:
 
     out = a.out or (a.dataset / "results" / "roi_ratio")
     out.mkdir(parents=True, exist_ok=True)
-    tag = f"{a.dff}_ref{a.ref_run}"
+    tag = f"{a.dff}_ref{a.ref_run}" + ("_" + "-".join(
+        m.replace(" ", "").replace("/", "") for m in measures) if a.rows else "")
     fig.savefig(out / f"{tag}_ratio_map.png", dpi=a.dpi, bbox_inches="tight")
     fig.savefig(out / f"{tag}_ratio_map.pdf", bbox_inches="tight")
     plt.close(fig)

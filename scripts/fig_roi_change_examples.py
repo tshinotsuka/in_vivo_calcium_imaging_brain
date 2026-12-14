@@ -4,16 +4,27 @@
 Each ROI gets one change score: the mean of a per-run activity measure over
 the comparison runs (--post, default every run after the reference) divided
 by the same measure in the reference run (--ref-run, default 1), on a log2
-scale. ROIs are then sorted by that score and three groups are taken:
+scale. Three groups are taken (--select side, the default):
 
-  decreased   the --k ROIs around the --low percentile of the score (default 10th)
-  unchanged   the --k ROIs whose score is closest to 0 (ratio closest to 1)
-  increased   the --k ROIs around the --high percentile (default 90th)
+  decreased   among ROIs with ratio < 1, the --k ROIs around the median ratio
+  unchanged   the --k ROIs whose ratio is closest to 1
+  increased   among ROIs with ratio > 1, the --k ROIs around the median ratio
 
-Representatives are taken near a percentile, not at the extremes, because the
-most extreme ratios are usually ROIs with a reference value near zero or a
-broken trace rather than typical behaviour. No threshold separates the groups;
-the percentile and the score of every ROI drawn are printed on the figure.
+so "decreased" is a typical ROI that went down and "increased" a typical ROI
+that went up, whatever the session-wide shift. If fewer than --k ROIs went
+up (or down), only those are drawn and the count is printed. The group is set
+by the direction of the ratio alone; no other threshold is used.
+
+--select percentile takes the --k ROIs around the --low and --high
+percentiles of all ROIs instead. Those are the lowest and highest ROIs
+relative to the rest of the session and are labelled "low" and "high",
+because in a session where nearly every ROI went down the high group can
+still have ratios below 1.
+
+Representatives are taken near a median or percentile, not at the extremes,
+because the most extreme ratios are usually ROIs with a reference value near
+zero or a broken trace rather than typical behaviour. The ratio and its
+percentile among all ROIs are printed for every ROI drawn.
 
 For each ROI the figure shows:
   left    crop of the mean image with the ROI outlined
@@ -27,6 +38,10 @@ Measures (--metric):
   dff    mean dF/F per run (compute_dff.py output)         [default]
   dF     mean dF/F x F0 per run (absolute change, raw units)
   spks   mean Suite2p spks / mean F0 per run (needs --spks)
+  rate   events per second per run from caiman_events.py (needs --events)
+
+With --events the event onsets are drawn as ticks under each dF/F trace and
+the run's event rate is written above it, whatever --metric is.
 
 Outputs: <dataset>/results/roi_change_examples/<dff>_<metric>_ref<r>.png/.pdf
 and _selected.csv (ROI, group, score, per-run values).
@@ -84,13 +99,15 @@ def main(argv=None) -> int:
     ap.add_argument("dataset", type=Path)
     ap.add_argument("--run", default="s2p_series")
     ap.add_argument("--dff", default="dff_acquisition_maximin_r0.7")
-    ap.add_argument("--metric", choices=("dff", "dF", "spks"), default="dff")
+    ap.add_argument("--metric", choices=("dff", "dF", "spks", "rate"), default="dff")
+    ap.add_argument("--events", type=Path, help="caiman_events.py output folder")
     ap.add_argument("--spks", type=Path, help="spks.npy or its folder (for --metric spks)")
     ap.add_argument("--ref-run", type=int, default=1)
     ap.add_argument("--post", help="comparison runs, e.g. 2-6 or 4,5,6 (default: all but ref)")
     ap.add_argument("--k", type=int, default=3, help="ROIs per group")
-    ap.add_argument("--low", type=float, default=10.0, help="percentile for 'decreased'")
-    ap.add_argument("--high", type=float, default=90.0, help="percentile for 'increased'")
+    ap.add_argument("--select", choices=("side", "percentile"), default="side")
+    ap.add_argument("--low", type=float, default=10.0, help="percentile for 'low' (--select percentile)")
+    ap.add_argument("--high", type=float, default=90.0, help="percentile for 'high' (--select percentile)")
     ap.add_argument("--rois", help="draw these ROIs instead (comma separated); group = 'chosen'")
     ap.add_argument("--display-bin-s", type=float, default=1.0)
     ap.add_argument("--crop-um", type=float, default=40.0, help="side of the image crop")
@@ -121,6 +138,13 @@ def main(argv=None) -> int:
     img = np.asarray(ops["meanImg"], dtype=float)
 
     f0_run = per_run_mean(f0, edges)
+    rate = ev_by_roi = None
+    if a.events:
+        rate = np.load(a.events / "rate.npy")
+        ev = np.genfromtxt(a.events / "events.csv", delimiter=",", names=True)
+        ev_by_roi = {}
+        for r_, fr in zip(ev["roi"].astype(int), ev["frame"].astype(int)):
+            ev_by_roi.setdefault(r_, []).append(fr)
     dff_run = per_run_mean(dff, edges)
     if a.metric == "dff":
         val = dff_run
@@ -129,6 +153,11 @@ def main(argv=None) -> int:
         val = np.stack([np.nanmean(np.asarray(dff[:, s:e]) / 100 * np.asarray(f0[:, s:e]), 1)
                         for s, e in zip(edges[:-1], edges[1:])], 1)
         label = "mean dF (a.u.)"
+    elif a.metric == "rate":
+        if rate is None:
+            raise SystemExit("--metric rate needs --events")
+        val = rate
+        label = "event rate (Hz)"
     else:
         if not a.spks:
             raise SystemExit("--metric spks needs --spks")
@@ -145,23 +174,34 @@ def main(argv=None) -> int:
     order = valid[np.argsort(score[valid])]
     pct_rank = {int(r): 100.0 * i / max(len(order) - 1, 1) for i, r in enumerate(order)}
 
-    def around(p):
-        c = int(round(p / 100 * (len(order) - 1)))
-        lo = max(0, min(c - a.k // 2, len(order) - a.k))
-        return list(order[lo: lo + a.k])
+    def around(seq, p):
+        if len(seq) <= a.k:
+            return list(seq)
+        c = int(round(p / 100 * (len(seq) - 1)))
+        lo = max(0, min(c - a.k // 2, len(seq) - a.k))
+        return list(seq[lo: lo + a.k])
 
+    near1 = sorted(valid[np.argsort(np.abs(score[valid]))][: a.k], key=lambda r: score[r])
+    down = order[score[order] < 0]
+    up = order[score[order] > 0]
     if a.rois:
         groups = [("chosen", [int(x) for x in a.rois.split(",")])]
+    elif a.select == "side":
+        groups = [("decreased", around(down, 50)), ("unchanged", near1),
+                  ("increased", around(up, 50))]
     else:
-        near1 = valid[np.argsort(np.abs(score[valid]))][: a.k]
-        groups = [("decreased", around(a.low)),
-                  ("unchanged", sorted(near1, key=lambda r: score[r])),
-                  ("increased", around(a.high))]
+        groups = [("low", around(order, a.low)), ("unchanged", near1),
+                  ("high", around(order, a.high))]
 
     print(f"{N} ROIs, {len(valid)} with a valid score; metric {a.metric}, "
           f"ref run {a.ref_run}, comparison runs {[k + 1 for k in post]}")
     print(f"score = log2(ratio): p{a.low:g} {np.percentile(score[valid], a.low):+.2f}  "
           f"median {np.median(score[valid]):+.2f}  p{a.high:g} {np.percentile(score[valid], a.high):+.2f}")
+    print(f"ratio < 1: {len(down)} ROIs ({100 * len(down) / len(valid):.0f}%), "
+          f"ratio > 1: {len(up)} ROIs ({100 * len(up) / len(valid):.0f}%)")
+    for g, rs in groups:
+        if g in ("decreased", "increased") and len(rs) < a.k:
+            print(f"NOTE: only {len(rs)} ROI(s) {g}")
 
     # --- figure -------------------------------------------------------------
     plt.rcParams.update({"pdf.fonttype": 42, "font.size": 7,
@@ -170,7 +210,8 @@ def main(argv=None) -> int:
     kb = max(1, int(round(a.display_bin_s * fs))) if a.display_bin_s > 0 else 1
     t = (np.arange(T // kb) + 0.5) * kb / fs if kb > 1 else np.arange(T) / fs
     half = int(round(a.crop_um / a.um_per_px / 2))
-    colors = {"decreased": "#2166ac", "unchanged": "0.35", "increased": "#b2182b", "chosen": "k"}
+    colors = {"decreased": "#2166ac", "low": "#2166ac", "unchanged": "0.35",
+              "increased": "#b2182b", "high": "#b2182b", "chosen": "k"}
 
     fig = plt.figure(figsize=(11, 1.75 * len(rows) + 0.6))
     outer = fig.add_gridspec(len(rows), 1, hspace=0.55)
@@ -207,7 +248,12 @@ def main(argv=None) -> int:
         axt.set_xlim(0, T / fs)
         axt.set_ylabel("dF/F %", fontsize=6)
         txt = "  ".join(f"r{k + 1} {dff_run[r, k]:.0f}%/F0 {f0_run[r, k] / max(f0_run[r, ref], 1e-9):.2f}"
+                        + (f"/{rate[r, k]:.2f}Hz" if rate is not None else "")
                         for k in range(n_run))
+        if ev_by_roi is not None and r in ev_by_roi:
+            lo_ = axt.get_ylim()[0]
+            axt.plot(np.asarray(ev_by_roi[r]) / fs, np.full(len(ev_by_roi[r]), lo_),
+                     "|", ms=4, mew=0.5, color="k", clip_on=False)
         axt.set_title(txt, fontsize=6, loc="left")
         axt.tick_params(labelbottom=False, labelsize=6)
 
@@ -224,13 +270,16 @@ def main(argv=None) -> int:
     fig.axes[-1].set_xlabel("time (s)")
     fig.suptitle(f"{a.dataset.name}   {a.dff}   change score = {label} in runs "
                  f"{','.join(str(k + 1) for k in post)} / run {a.ref_run}   "
-                 f"groups near p{a.low:g}, ratio 1, p{a.high:g}   display bins {kb / fs:.2f} s   "
+                 + (f"groups: median of ratio<1 ({len(down)} ROIs), closest to 1, median of ratio>1 ({len(up)} ROIs)   "
+                    if a.select == "side" else f"groups near p{a.low:g}, ratio 1, p{a.high:g}   ")
+                 + f"display bins {kb / fs:.2f} s   "
                  "black line = run mean;  bottom: F grey, F0 black",
                  fontsize=7, x=0.01, ha="left")
 
     out = a.out or (a.dataset / "results" / "roi_change_examples")
     out.mkdir(parents=True, exist_ok=True)
-    tag = f"{a.dff}_{a.metric}_ref{a.ref_run}" + (f"_post{a.post}" if a.post else "")
+    tag = (f"{a.dff}_{a.metric}_ref{a.ref_run}" + (f"_post{a.post}" if a.post else "")
+           + ("" if a.select == "side" else "_pct"))
     fig.savefig(out / f"{tag}.png", dpi=a.dpi, bbox_inches="tight")
     fig.savefig(out / f"{tag}.pdf", bbox_inches="tight")
     plt.close(fig)
