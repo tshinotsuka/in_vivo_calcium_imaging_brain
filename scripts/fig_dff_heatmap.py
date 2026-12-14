@@ -6,8 +6,12 @@ Two panels, each written as its own file (assembled later in Illustrator):
   <out>_traces.png/.pdf    example ROIs stacked, with scale bars
                            (time and dF/F %), drawn at the same time range
 
-Input is the dF/F written by compute_dff.py (dff.npy, percent). Nothing is
-filtered (no smoothing), as in the methods of the reference figure.
+Input is the dF/F written by compute_dff.py (dff.npy, percent). The dF/F
+itself is not filtered. For display only, frames are averaged into
+non-overlapping time bins (--display-bin-s, default 1 s): a 30 min, 30 Hz
+recording has 54000 frames, far more than the figure has pixels, and single
+30 Hz frames are dominated by shot noise. The bin width is printed on both
+panels and written to <out>_panels.json. --display-bin-s 0 draws every frame.
 
 ROI order:
   --sort index       stat.npy order (default)
@@ -69,6 +73,10 @@ def main():
     ap.add_argument("--tmax", type=float, default=0.0)
     ap.add_argument("--traces", type=int, default=50, help="number of example ROIs")
     ap.add_argument("--trace-rois", type=int, nargs="+", help="explicit example ROIs (0-based)")
+    ap.add_argument("--display-bin-s", type=float, default=1.0,
+                    help="average frames into bins of this many seconds for display; 0 = none")
+    ap.add_argument("--step-dff", type=float,
+                    help="vertical spacing between stacked traces in %% dF/F (default: --bar-dff)")
     ap.add_argument("--bar-s", type=float, default=200.0)
     ap.add_argument("--bar-dff", type=float, default=100.0)
     ap.add_argument("--out")
@@ -81,15 +89,22 @@ def main():
     fs = float(meta["fs"])
     edges = np.asarray(meta["acquisition_edges"]) / fs
     N, T = dff.shape
-    t = np.arange(T) / fs
+    order = load_order(a.dataset, N, a.sort)
+    k_bin = max(1, int(round(a.display_bin_s * fs))) if a.display_bin_s > 0 else 1
+    if k_bin > 1:                                  # display bins, NaN-aware
+        nb = T // k_bin
+        dff = np.nanmean(dff[:, : nb * k_bin].reshape(N, nb, k_bin), axis=2)
+        t = (np.arange(nb) + 0.5) * k_bin / fs
+    else:
+        t = np.arange(T) / fs
     t0, t1 = a.tmin, (a.tmax if a.tmax > 0 else t[-1])
     sel = (t >= t0) & (t <= t1)
-    order = load_order(a.dataset, N, a.sort)
+    bin_txt = f"display bins {k_bin / fs:.2f} s" if k_bin > 1 else "every frame"
 
     prefix = Path(a.out) if a.out else a.dataset / "results" / "fig_dff" / a.dff
     prefix.parent.mkdir(parents=True, exist_ok=True)
     label = (f"{a.dataset.name}  |  {a.dff}  |  {N} ROIs, sort={a.sort}  |  "
-             f"neucoeff {meta['neucoeff']:g}, F0 {meta['baseline']} per {meta['scope']}")
+             f"neucoeff {meta['neucoeff']:g}, F0 {meta['baseline']} per {meta['scope']}  |  {bin_txt}")
 
     # ---- heatmap ----
     fig, ax = plt.subplots(figsize=(4.5, 5.5))
@@ -110,7 +125,7 @@ def main():
     # ---- stacked traces ----
     rois = a.trace_rois if a.trace_rois else list(order[: min(a.traces, N)])
     k = len(rois)
-    step = a.bar_dff * 1.0                      # one scale-bar height between traces
+    step = a.step_dff if a.step_dff else a.bar_dff   # spacing between traces
     fig, ax = plt.subplots(figsize=(3.2, max(3.0, 0.11 * k + 1)))
     for j, i in enumerate(rois):
         y = np.nan_to_num(dff[i, sel])
@@ -126,7 +141,7 @@ def main():
     ax.plot([xd, xd], [yb, yb + a.bar_dff], color=TRACE_COLOR, lw=1.5, solid_capstyle="butt")
     ax.text(xd - 0.01 * (t1 - t0), yb + a.bar_dff / 2, f"{a.bar_dff:g}% ΔF/F",
             ha="right", va="center", fontsize=7)
-    ax.set_title(f"ROIs: {', '.join(str(r) for r in rois[:12])}{' ...' if k > 12 else ''}",
+    ax.set_title(f"{bin_txt}  |  ROIs: {', '.join(str(r) for r in rois[:12])}{' ...' if k > 12 else ''}",
                  fontsize=5, loc="left")
     save(fig, prefix, "traces")
 
@@ -135,7 +150,9 @@ def main():
             ("scope", "baseline", "win_baseline_s", "neucoeff")},
         "sort": a.sort, "vmax_pct": a.vmax, "time_range_s": [t0, t1],
         "trace_rois": [int(r) for r in rois], "scale_bars": {"s": a.bar_s, "dff_pct": a.bar_dff},
-        "filtering": "none",
+        "trace_step_dff_pct": step,
+        "filtering": "none on dF/F; display only: mean over non-overlapping bins of "
+                     f"{k_bin} frames ({k_bin / fs:.3f} s)" if k_bin > 1 else "none",
     }, indent=2))
 
 
