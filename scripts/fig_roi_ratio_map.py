@@ -14,9 +14,15 @@ Rows of the figure (one per measure that is available):
                 F0 of the same ROI in the same run. Suite2p's FAQ suggests
                 normalising spks by F0; without it, a run in which the whole
                 image is brighter would look more active.
+  mean dF       time average of the absolute change, dF/F x F0 (the numerator
+                of dF/F, in raw fluorescence units). dF/F falls when F0 rises
+                even if dF is unchanged; this row shows dF itself.
   F0            mean F0 (the denominator of dF/F) in each run. Shown so that a
                 change in brightness can be told apart from a change in
                 activity.
+  Fneu          mean neuropil signal (Suite2p Fneu.npy) around each ROI. An
+                optical gain change (scattering, excitation) raises Fneu as much
+                as F0; a change inside the cells raises F0 more than Fneu.
 
 No threshold is applied anywhere (Suite2p advises against thresholding spks),
 so there is no event rate in Hz here. ROIs whose reference value is <= 0 are
@@ -65,7 +71,7 @@ def main(argv=None) -> int:
     ap.add_argument("--ref-run", type=int, default=1, help="reference acquisition (1-based)")
     ap.add_argument("--max-fold", type=float, default=2.0,
                     help="colour scale runs from 1/max-fold to max-fold")
-    ap.add_argument("--no-f0", action="store_true", help="omit the F0 row")
+    ap.add_argument("--no-f0", action="store_true", help="omit the dF, F0 and Fneu rows")
     ap.add_argument("--alpha", type=float, default=0.85)
     ap.add_argument("--out", type=Path, help="default <dataset>/results/roi_ratio")
     ap.add_argument("--dpi", type=int, default=200)
@@ -103,7 +109,12 @@ def main(argv=None) -> int:
             raise SystemExit(f"spks {spks.shape} and dff {dff.shape} differ in shape")
         measures["mean spks/F0"] = per_run_mean(spks, edges) / np.where(f0_run > 0, f0_run, np.nan)
     if not a.no_f0:
+        dF = np.stack([np.nanmean(np.asarray(dff[:, s_:e_]) / 100.0 * np.asarray(f0[:, s_:e_]), axis=1)
+                       for s_, e_ in zip(edges[:-1], edges[1:])], 1)
+        measures["mean dF"] = dF
         measures["F0"] = f0_run
+        if (plane / "Fneu.npy").exists():
+            measures["Fneu"] = per_run_mean(np.load(plane / "Fneu.npy", mmap_mode="r"), edges)
 
     ratios = {}
     for name, v in measures.items():
