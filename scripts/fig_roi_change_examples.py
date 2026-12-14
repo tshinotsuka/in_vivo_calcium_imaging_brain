@@ -1,0 +1,252 @@
+#!/usr/bin/env python
+"""Traces of representative ROIs whose activity went down, up, or stayed.
+
+Each ROI gets one change score: the mean of a per-run activity measure over
+the comparison runs (--post, default every run after the reference) divided
+by the same measure in the reference run (--ref-run, default 1), on a log2
+scale. ROIs are then sorted by that score and three groups are taken:
+
+  decreased   the --k ROIs around the --low percentile of the score (default 10th)
+  unchanged   the --k ROIs whose score is closest to 0 (ratio closest to 1)
+  increased   the --k ROIs around the --high percentile (default 90th)
+
+Representatives are taken near a percentile, not at the extremes, because the
+most extreme ratios are usually ROIs with a reference value near zero or a
+broken trace rather than typical behaviour. No threshold separates the groups;
+the percentile and the score of every ROI drawn are printed on the figure.
+
+For each ROI the figure shows:
+  left    crop of the mean image with the ROI outlined
+  top     dF/F over the whole session (display bins, --display-bin-s), run
+          boundaries dotted, reference run shaded, and the run mean as a
+          horizontal line inside each run
+  bottom  raw F (grey) and F0 (black), so that a change in dF/F can be read
+          against a change in its denominator
+
+Measures (--metric):
+  dff    mean dF/F per run (compute_dff.py output)         [default]
+  dF     mean dF/F x F0 per run (absolute change, raw units)
+  spks   mean Suite2p spks / mean F0 per run (needs --spks)
+
+Outputs: <dataset>/results/roi_change_examples/<dff>_<metric>_ref<r>.png/.pdf
+and _selected.csv (ROI, group, score, per-run values).
+
+Example
+-------
+    python scripts/fig_roi_change_examples.py $WS/20261204_sub-sk70_ses-02
+    python scripts/fig_roi_change_examples.py $WS/20261204_sub-sk70_ses-02 --metric dF --post 4-6
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+
+def parse_runs(text, n_run, ref):
+    if not text:
+        return [k for k in range(n_run) if k != ref]
+    out = []
+    for part in text.split(","):
+        if "-" in part:
+            a, b = part.split("-")
+            out += list(range(int(a) - 1, int(b)))
+        else:
+            out.append(int(part) - 1)
+    out = [k for k in out if 0 <= k < n_run and k != ref]
+    if not out:
+        raise SystemExit(f"--post {text}: no valid runs")
+    return out
+
+
+def per_run_mean(x, edges):
+    return np.stack([np.nanmean(np.asarray(x[:, s:e]), axis=1)
+                     for s, e in zip(edges[:-1], edges[1:])], 1)
+
+
+def binned(x, k):
+    if k <= 1:
+        return x
+    nb = len(x) // k
+    return np.nanmean(x[: nb * k].reshape(nb, k), axis=1)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("dataset", type=Path)
+    ap.add_argument("--run", default="s2p_series")
+    ap.add_argument("--dff", default="dff_acquisition_maximin_r0.7")
+    ap.add_argument("--metric", choices=("dff", "dF", "spks"), default="dff")
+    ap.add_argument("--spks", type=Path, help="spks.npy or its folder (for --metric spks)")
+    ap.add_argument("--ref-run", type=int, default=1)
+    ap.add_argument("--post", help="comparison runs, e.g. 2-6 or 4,5,6 (default: all but ref)")
+    ap.add_argument("--k", type=int, default=3, help="ROIs per group")
+    ap.add_argument("--low", type=float, default=10.0, help="percentile for 'decreased'")
+    ap.add_argument("--high", type=float, default=90.0, help="percentile for 'increased'")
+    ap.add_argument("--rois", help="draw these ROIs instead (comma separated); group = 'chosen'")
+    ap.add_argument("--display-bin-s", type=float, default=1.0)
+    ap.add_argument("--crop-um", type=float, default=40.0, help="side of the image crop")
+    ap.add_argument("--um-per-px", type=float, default=0.9954)
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--dpi", type=int, default=150)
+    a = ap.parse_args(argv)
+
+    s2p = a.dataset / "work" / a.run
+    plane = s2p / "suite2p" / "plane0"
+    ddir = s2p / a.dff
+    meta = json.loads((ddir / "dff.json").read_text())
+    fs = float(meta["fs"])
+    edges = np.asarray(meta["acquisition_edges"], dtype=int)
+    n_run = len(edges) - 1
+    ref = a.ref_run - 1
+    post = parse_runs(a.post, n_run, ref)
+
+    dff = np.load(ddir / "dff.npy", mmap_mode="r")
+    f0 = np.load(ddir / "f0.npy", mmap_mode="r")
+    F = np.load(plane / "F.npy", mmap_mode="r")
+    N, T = dff.shape
+    stat = np.load(plane / "stat.npy", allow_pickle=True)
+    ops = {}
+    for cand in ("ops.npy", "reg_outputs.npy"):
+        if (plane / cand).exists():
+            ops.update(np.load(plane / cand, allow_pickle=True).item())
+    img = np.asarray(ops["meanImg"], dtype=float)
+
+    f0_run = per_run_mean(f0, edges)
+    dff_run = per_run_mean(dff, edges)
+    if a.metric == "dff":
+        val = dff_run
+        label = "mean dF/F (%)"
+    elif a.metric == "dF":
+        val = np.stack([np.nanmean(np.asarray(dff[:, s:e]) / 100 * np.asarray(f0[:, s:e]), 1)
+                        for s, e in zip(edges[:-1], edges[1:])], 1)
+        label = "mean dF (a.u.)"
+    else:
+        if not a.spks:
+            raise SystemExit("--metric spks needs --spks")
+        sp = a.spks / "spks.npy" if a.spks.is_dir() else a.spks
+        spks = np.load(sp, mmap_mode="r")
+        val = per_run_mean(spks, edges) / np.where(f0_run > 0, f0_run, np.nan)
+        label = "mean spks / F0"
+
+    base = val[:, ref]
+    comp = np.nanmean(val[:, post], axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        score = np.where((base > 0) & (comp > 0), np.log2(comp / base), np.nan)
+    valid = np.flatnonzero(np.isfinite(score))
+    order = valid[np.argsort(score[valid])]
+    pct_rank = {int(r): 100.0 * i / max(len(order) - 1, 1) for i, r in enumerate(order)}
+
+    def around(p):
+        c = int(round(p / 100 * (len(order) - 1)))
+        lo = max(0, min(c - a.k // 2, len(order) - a.k))
+        return list(order[lo: lo + a.k])
+
+    if a.rois:
+        groups = [("chosen", [int(x) for x in a.rois.split(",")])]
+    else:
+        near1 = valid[np.argsort(np.abs(score[valid]))][: a.k]
+        groups = [("decreased", around(a.low)),
+                  ("unchanged", sorted(near1, key=lambda r: score[r])),
+                  ("increased", around(a.high))]
+
+    print(f"{N} ROIs, {len(valid)} with a valid score; metric {a.metric}, "
+          f"ref run {a.ref_run}, comparison runs {[k + 1 for k in post]}")
+    print(f"score = log2(ratio): p{a.low:g} {np.percentile(score[valid], a.low):+.2f}  "
+          f"median {np.median(score[valid]):+.2f}  p{a.high:g} {np.percentile(score[valid], a.high):+.2f}")
+
+    # --- figure -------------------------------------------------------------
+    plt.rcParams.update({"pdf.fonttype": 42, "font.size": 7,
+                         "font.sans-serif": ["Arial", "Liberation Sans", "DejaVu Sans"]})
+    rows = [(g, r) for g, rs in groups for r in rs]
+    kb = max(1, int(round(a.display_bin_s * fs))) if a.display_bin_s > 0 else 1
+    t = (np.arange(T // kb) + 0.5) * kb / fs if kb > 1 else np.arange(T) / fs
+    half = int(round(a.crop_um / a.um_per_px / 2))
+    colors = {"decreased": "#2166ac", "unchanged": "0.35", "increased": "#b2182b", "chosen": "k"}
+
+    fig = plt.figure(figsize=(11, 1.75 * len(rows) + 0.6))
+    outer = fig.add_gridspec(len(rows), 1, hspace=0.55)
+    for i, (g, r) in enumerate(rows):
+        gs = outer[i].subgridspec(2, 2, width_ratios=[1, 9], height_ratios=[2.2, 1],
+                                  hspace=0.08, wspace=0.03)
+        s = stat[r]
+        cy, cx = int(s["med"][0]), int(s["med"][1])
+        y0, x0 = max(cy - half, 0), max(cx - half, 0)
+        y1, x1 = min(cy + half, img.shape[0]), min(cx + half, img.shape[1])
+        axi = fig.add_subplot(gs[:, 0])
+        crop = img[y0:y1, x0:x1]
+        axi.imshow(crop, cmap="gray", vmin=np.percentile(crop, 1), vmax=np.percentile(crop, 99.7))
+        m = np.zeros(crop.shape, bool)
+        yp, xp = s["ypix"] - y0, s["xpix"] - x0
+        ok = (yp >= 0) & (yp < crop.shape[0]) & (xp >= 0) & (xp < crop.shape[1])
+        m[yp[ok], xp[ok]] = True
+        axi.contour(m, levels=[0.5], colors=[colors[g]], linewidths=0.8)
+        axi.set_xticks([]); axi.set_yticks([])
+        sc = score[r]
+        axi.set_title(f"ROI {r}  {g}\nx{2 ** sc:.2f}"
+                      + (f" (p{pct_rank[r]:.0f})" if r in pct_rank else ""),
+                      fontsize=7, color=colors[g])
+
+        axt = fig.add_subplot(gs[0, 1])
+        axt.plot(t, binned(np.asarray(dff[r], float), kb), lw=0.4, color=colors[g])
+        for k in range(n_run):
+            s0, s1 = edges[k] / fs, edges[k + 1] / fs
+            if k == ref:
+                axt.axvspan(s0, s1, color="0.92", zorder=0)
+            axt.hlines(dff_run[r, k], s0, s1, color="k", lw=0.9, zorder=3)
+            if k:
+                axt.axvline(s0, color="0.5", lw=0.5, ls=":")
+        axt.set_xlim(0, T / fs)
+        axt.set_ylabel("dF/F %", fontsize=6)
+        txt = "  ".join(f"r{k + 1} {dff_run[r, k]:.0f}%/F0 {f0_run[r, k] / max(f0_run[r, ref], 1e-9):.2f}"
+                        for k in range(n_run))
+        axt.set_title(txt, fontsize=6, loc="left")
+        axt.tick_params(labelbottom=False, labelsize=6)
+
+        axf = fig.add_subplot(gs[1, 1], sharex=axt)
+        axf.plot(t, binned(np.asarray(F[r], float), kb), lw=0.4, color="0.6")
+        axf.plot(t, binned(np.asarray(f0[r], float), kb), lw=0.8, color="k")
+        for k in range(1, n_run):
+            axf.axvline(edges[k] / fs, color="0.5", lw=0.5, ls=":")
+        axf.set_ylabel("F, F0", fontsize=6)
+        axf.tick_params(labelsize=6, labelbottom=(i == len(rows) - 1))
+        for ax in (axt, axf):
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+    fig.axes[-1].set_xlabel("time (s)")
+    fig.suptitle(f"{a.dataset.name}   {a.dff}   change score = {label} in runs "
+                 f"{','.join(str(k + 1) for k in post)} / run {a.ref_run}   "
+                 f"groups near p{a.low:g}, ratio 1, p{a.high:g}   display bins {kb / fs:.2f} s   "
+                 "black line = run mean;  bottom: F grey, F0 black",
+                 fontsize=7, x=0.01, ha="left")
+
+    out = a.out or (a.dataset / "results" / "roi_change_examples")
+    out.mkdir(parents=True, exist_ok=True)
+    tag = f"{a.dff}_{a.metric}_ref{a.ref_run}" + (f"_post{a.post}" if a.post else "")
+    fig.savefig(out / f"{tag}.png", dpi=a.dpi, bbox_inches="tight")
+    fig.savefig(out / f"{tag}.pdf", bbox_inches="tight")
+    plt.close(fig)
+    with open(out / f"{tag}_selected.csv", "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["roi", "group", "ratio", "percentile"] +
+                   [f"run{k + 1} {a.metric}" for k in range(n_run)] +
+                   [f"run{k + 1} F0" for k in range(n_run)])
+        for g, r in rows:
+            w.writerow([r, g, f"{2 ** score[r]:.4g}", f"{pct_rank.get(r, float('nan')):.1f}"] +
+                       [f"{v:.4g}" for v in val[r]] + [f"{v:.4g}" for v in f0_run[r]])
+    for g, r in rows:
+        print(f"  {g:>9}  ROI {r:4d}  ratio x{2 ** score[r]:.2f}")
+    print(f"wrote {out}/{tag}.png/.pdf and _selected.csv")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
