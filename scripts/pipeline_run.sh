@@ -97,10 +97,11 @@ cr() {   # run inside a conda env
   run conda run --no-capture-output -n "$env" "$@"
 }
 
-cond_of() {  # condition order from the raw file names
+cond_of() {  # condition order from the raw file names (file_cond, not the corrected condition)
   local raw=$1
   if   compgen -G "$raw/*cond-wi_*" > /dev/null;        then echo "baseline,wi"
   elif compgen -G "$raw/*cond-vehicleip_*" > /dev/null; then echo "baseline,vehicleip"
+  elif compgen -G "$raw/*cond-baseline_*" > /dev/null;  then echo "baseline"
   else echo ""; fi
 }
 
