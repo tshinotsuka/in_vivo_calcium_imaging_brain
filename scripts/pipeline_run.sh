@@ -66,6 +66,7 @@ ENV_CAIMAN=caiman      # caiman_events.py
 ENV_META=ivwib         # generate_metadata.py
 NEUCOEFF=0.7
 TAU=0.27
+MIN_FRAMES=1000
 DFF_DIR=dff_acquisition_maximin_r0.7
 SPK_DIR=s2p_spikes_std
 EV_DIR=caiman_oasis_p2
@@ -152,15 +153,15 @@ do_dataset() {
   say "cond order: $COND"
 
   # dry-run gate
-  cr "$ENV_S2P" python "$CALC_REPO/scripts/run_suite2p_series.py" \
-      --dataset "$D" --cond "$COND" --dry-run || { say "FAIL $ds: dry-run"; return 1; }
+    cr "$ENV_S2P" python "$CALC_REPO/scripts/run_suite2p_series.py" \
+      --dataset "$D" --cond "$COND" --min-frames "$MIN_FRAMES" --dry-run || { say "FAIL $ds: dry-run"; return 1; }
 
   # suite2p
   if [ -f "$PLANE/F.npy" ]; then
     say "suite2p: F.npy exists, skipped"
   else
-    cr "$ENV_S2P" python "$CALC_REPO/scripts/run_suite2p_series.py" \
-        --dataset "$D" --cond "$COND" || { say "FAIL $ds: suite2p"; return 1; }
+        cr "$ENV_S2P" python "$CALC_REPO/scripts/run_suite2p_series.py" \
+        --dataset "$D" --cond "$COND" --min-frames "$MIN_FRAMES" || { say "FAIL $ds: suite2p"; return 1; }
   fi
   [ "$DRY" = 1 ] || [ -f "$PLANE/F.npy" ] || { say "FAIL $ds: no F.npy after suite2p"; return 1; }
 
