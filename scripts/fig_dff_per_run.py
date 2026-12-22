@@ -47,6 +47,21 @@ COND_COLOR = {"vehicleip": "#2166ac", "wi": "#b2182b", "baseline": "0.4"}
 
 
 def cond_of(ds: Path) -> str:
+    """The session's condition, from metadata.yaml when it is there.
+
+    The raw file names are not reliable for this: the earliest sessions were
+    recorded with every run named cond-baseline and the real condition was
+    entered afterwards, which is what metadata.yaml's `condition` holds while
+    `file_cond` keeps the name on disk. So read `condition`, and fall back to
+    the file names only when there is no metadata yet.
+    """
+    meta = ds / "raw" / "metadata.yaml"
+    if meta.exists():
+        conds = re.findall(r"^\s+condition:\s*(\S+)\s*$", meta.read_text(errors="replace"),
+                           flags=re.M)
+        for c in ("wi", "vehicleip", "dexicm", "noinj"):
+            if c in conds:
+                return c
     if list(ds.glob("raw/*cond-wi_*")):
         return "wi"
     if list(ds.glob("raw/*cond-vehicleip_*")):

@@ -18,9 +18,36 @@ session are comparable, and each session gets its own range. --share-y all
 puts every session on one range instead; --share-y none lets each panel
 choose. The reference run is shaded.
 
-dF/F0 has F0 in its denominator and F0 drifts over a session, so a rising row
-can be a falling baseline rather than rising activity: read this next to the
-per-run brightness from fig_mean_per_run.py.
+--f0 chooses the denominator, which decides what a change between runs means:
+
+  per-run  (default) each run keeps the baseline compute_dff.py gave it. The
+           baseline follows the session's drift, so a run where the whole image
+           dimmed is divided by a smaller number and its dF/F0 rises even when
+           the absolute change did not. Right for comparing activity within a
+           run; misleading across runs.
+  ref-run  every run is divided by each ROI's mean baseline in --ref-run, so
+           all runs share one denominator. A row then shows the absolute
+           change in units of the starting baseline, and a dimming session
+           falls instead of rising. Right for comparing runs; it carries the
+           optical drift into the trace, which is the point.
+
+Neither removes the drift: per-run hides it in the denominator, ref-run shows
+it. Read either next to the per-run brightness from fig_mean_per_run.py.
+Note that --scope series in compute_dff.py does not give a fixed baseline
+either, because maximin is a moving 60 s window whichever scope it runs in;
+only --f0 ref-run here holds the denominator still.
+
+--zero sets where the resting level sits on the y axis. Suite2p's maximin
+baseline is the minimum of the smoothed trace inside a 60 s window, so every
+frame lies above it and a resting dF/F0 floats near +10% rather than 0, by a
+different amount in each run. --zero run-p10 subtracts, per run, the 10th
+percentile over time of that run's population mean, which puts each run's
+resting level at 0 and reads as "percent change, 0 = no change". It shifts the
+trace only: the size of each rise is untouched, and the run-to-run difference
+in resting level is removed, so use --zero none when that difference is what
+you are looking at. (compute_dff.py's --baseline prctile does not do this: its
+percentile is of the whole trace, so F0 lands near the trace minimum and the
+resting level floats higher still, not lower.)
 
 Outputs <out>/dff_popmean.png/.pdf and dff_popmean.csv (one row per run with
 the mean, its standard error over ROIs, and the number of ROIs).
@@ -49,6 +76,21 @@ COND_COLOR = {"vehicleip": "#2166ac", "wi": "#b2182b", "baseline": "0.4"}
 
 
 def cond_of(ds: Path) -> str:
+    """The session's condition, from metadata.yaml when it is there.
+
+    The raw file names are not reliable for this: the earliest sessions were
+    recorded with every run named cond-baseline and the real condition was
+    entered afterwards, which is what metadata.yaml's `condition` holds while
+    `file_cond` keeps the name on disk. So read `condition`, and fall back to
+    the file names only when there is no metadata yet.
+    """
+    meta = ds / "raw" / "metadata.yaml"
+    if meta.exists():
+        conds = re.findall(r"^\s+condition:\s*(\S+)\s*$", meta.read_text(errors="replace"),
+                           flags=re.M)
+        for c in ("wi", "vehicleip", "dexicm", "noinj"):
+            if c in conds:
+                return c
     if list(ds.glob("raw/*cond-wi_*")):
         return "wi"
     if list(ds.glob("raw/*cond-vehicleip_*")):
@@ -69,7 +111,13 @@ def main(argv=None) -> int:
     ap.add_argument("--display-bin-s", type=float, default=1.0,
                     help="average frames into bins of this many seconds; 0 = every frame")
     ap.add_argument("--share-y", choices=("session", "all", "none"), default="session")
+    ap.add_argument("--f0", choices=("per-run", "ref-run"), default="per-run",
+                    help="denominator: each run's own baseline, or each ROI's mean "
+                         "baseline in --ref-run (one baseline for every run)")
     ap.add_argument("--ref-run", type=int, default=1)
+    ap.add_argument("--zero", choices=("none", "run-p10"), default="none",
+                    help="run-p10 subtracts each run's 10th percentile over time, "
+                         "so resting sits at 0")
     ap.add_argument("--sem", action="store_true",
                     help="shade the standard error over ROIs around the mean")
     ap.add_argument("--out", type=Path, default=Path("results/dff_popmean"))
@@ -87,16 +135,27 @@ def main(argv=None) -> int:
         edges = np.asarray(meta["acquisition_edges"], dtype=int)
         dff = np.load(p / "dff.npy", mmap_mode="r")
         n_roi = dff.shape[0]
+        f0 = None
+        if a.f0 == "ref-run":
+            f0 = np.load(p / "f0.npy", mmap_mode="r")
+            rs, re_ = edges[a.ref_run - 1], edges[a.ref_run]
+            f0_ref = np.nanmean(np.asarray(f0[:, rs:re_], dtype=np.float64), axis=1)
+            f0_ref = np.where(f0_ref > 0, f0_ref, np.nan)[:, None]
         kb = max(1, int(round(a.display_bin_s * fs))) if a.display_bin_s > 0 else 1
         traces, sems = [], []
         for s, e in zip(edges[:-1], edges[1:]):
             x = np.asarray(dff[:, s:e], dtype=np.float32)
+            if f0 is not None:   # rebuild dF, then divide by the reference run's F0
+                x = x / 100.0 * np.asarray(f0[:, s:e], dtype=np.float32)
+                x = x / f0_ref * 100.0
             m = np.nanmean(x, axis=0)                      # mean over ROIs, per frame
             sem = np.nanstd(x, axis=0) / np.sqrt(max(n_roi, 1))
             if kb > 1:
                 nb = len(m) // kb
                 m = np.nanmean(m[: nb * kb].reshape(nb, kb), axis=1)
                 sem = np.nanmean(sem[: nb * kb].reshape(nb, kb), axis=1)
+            if a.zero == "run-p10":
+                m = m - np.nanpercentile(m, 10)
             traces.append(m)
             sems.append(sem)
         rows.append({"name": ds.name, "mouse": mouse_of(ds.name), "cond": cond_of(ds),
@@ -154,7 +213,10 @@ def main(argv=None) -> int:
                              float(np.nanstd(m) / np.sqrt(max(len(m), 1)))])
     for k in range(n_run):
         axes[-1, k].set_xlabel("time in run (s)", fontsize=7)
-    fig.suptitle(f"mean dF/F0 over ROIs, per acquisition   {a.dff}   {bin_txt}   "
+    f0_txt = ("baseline per run" if a.f0 == "per-run"
+              else f"one baseline for all runs: each ROI's mean F0 in run {a.ref_run}")
+    f0_txt += "   zeroed at each run's 10th percentile" if a.zero == "run-p10" else ""
+    fig.suptitle(f"mean dF/F0 over ROIs, per acquisition   {a.dff}   {bin_txt}   {f0_txt}   "
                  f"thin line = run mean, shaded panel = run {a.ref_run}, y shared per "
                  f"{a.share_y}\n"
                  "dF/F0 has F0 in its denominator: read next to the per-run brightness "
@@ -162,14 +224,16 @@ def main(argv=None) -> int:
                  fontsize=7, x=0.01, ha="left")
     fig.subplots_adjust(hspace=0.35, wspace=0.12)
     a.out.mkdir(parents=True, exist_ok=True)
-    fig.savefig(a.out / "dff_popmean.png", dpi=a.dpi, bbox_inches="tight")
-    fig.savefig(a.out / "dff_popmean.pdf", bbox_inches="tight")
+    tag = ("dff_popmean" + ("" if a.f0 == "per-run" else f"_f0ref{a.ref_run}")
+           + ("" if a.zero == "none" else "_zero" + a.zero.replace("-", "")))
+    fig.savefig(a.out / f"{tag}.png", dpi=a.dpi, bbox_inches="tight")
+    fig.savefig(a.out / f"{tag}.pdf", bbox_inches="tight")
     plt.close(fig)
-    with open(a.out / "dff_popmean.csv", "w", newline="") as fh:
+    with open(a.out / f"{tag}.csv", "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["dataset", "cond", "run", "n_rois", "mean_dff0_pct", "sem_over_time"])
         w.writerows(out_rows)
-    print(f"{len(rows)} session(s) -> {a.out}/dff_popmean.png/.pdf and dff_popmean.csv")
+    print(f"{len(rows)} session(s) -> {a.out}/{tag}.png/.pdf and {tag}.csv")
     hdr = f"{'dataset':30} {'cond':>10} " + " ".join(f"{'r'+str(k+1):>7}" for k in range(n_run))
     print("\n" + hdr)
     for r in rows:
