@@ -1,21 +1,21 @@
 #!/usr/bin/env python
-"""Mean dF/F per acquisition, one row per session, runs across.
+"""Mean dF/F0 per acquisition, one row per session, runs across.
 
 Each row is one session and each column one acquisition (run), so runs of the
 same session are read left to right and different sessions, including the two
 sessions of one mouse, are read top to bottom. Rows are ordered by mouse, so a
 mouse's saline and water sessions sit next to each other.
 
-Per run the figure shows the spread over ROIs of that ROI's mean dF/F in that
+Per run the figure shows the spread over ROIs of that ROI's mean dF/F0 in that
 run: a box (quartiles) with whiskers at the 5th and 95th percentile, and the
-median as a line across the row for reference. dF/F comes from compute_dff.py
+median as a line across the row for reference. dF/F0 comes from compute_dff.py
 and is not filtered.
 
 --relative divides every ROI by its own value in the reference run, so the row
-shows the change rather than the level. Use it to compare sessions whose dF/F
+shows the change rather than the level. Use it to compare sessions whose dF/F0
 levels differ; use the default to see the levels themselves.
 
-A caution the figure prints on itself: dF/F has F0 in the denominator, and F0
+A caution the figure prints on itself: dF/F0 has F0 in the denominator, and F0
 changes over a session (fig_mean_per_run.py measures it). A row that rises may
 be a baseline that fell rather than activity that rose, so read this figure
 next to the brightness table.
@@ -90,11 +90,11 @@ def main(argv=None) -> int:
     if not rows:
         raise SystemExit("no dataset had dff.npy" + (f"; skipped {skipped}" if skipped else ""))
     if skipped:
-        print(f"skipped (no dF/F yet): {', '.join(skipped)}")
+        print(f"skipped (no dF/F0 yet): {', '.join(skipped)}")
     rows.sort(key=lambda r: (r["mouse"], r["name"]))
 
     n_run = max(r["per"].shape[1] for r in rows)
-    unit = "x run %d" % a.ref_run if a.relative else "% dF/F"
+    unit = "x run %d" % a.ref_run if a.relative else "% dF/F0"
 
     plt.rcParams.update({"pdf.fonttype": 42, "font.size": 8,
                          "font.sans-serif": ["Arial", "Liberation Sans", "DejaVu Sans"]})
@@ -128,10 +128,10 @@ def main(argv=None) -> int:
     axes[-1].set_xticks(range(1, n_run + 1))
     axes[-1].set_xticks(range(1, n_run + 1))
     axes[-1].set_xticklabels([f"run {k}" for k in range(1, n_run + 1)])
-    fig.suptitle(f"mean dF/F per acquisition, per ROI   {a.dff}   box = quartiles, "
+    fig.suptitle(f"mean dF/F0 per acquisition, per ROI   {a.dff}   box = quartiles, "
                  f"whiskers 5-95%, dashed = run {a.ref_run} median   unit: {unit}\n"
-                 "dF/F has F0 in its denominator: read next to the per-run brightness "
-                 "(fig_mean_per_run.py), because a falling baseline raises dF/F on its own",
+                 "dF/F0 has F0 in its denominator: read next to the per-run brightness "
+                 "(fig_mean_per_run.py), because a falling baseline raises dF/F0 on its own",
                  fontsize=7, x=0.01, ha="left")
     a.out.mkdir(parents=True, exist_ok=True)
     tag = "dff_per_run" + ("_relative" if a.relative else "")
