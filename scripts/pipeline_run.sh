@@ -135,6 +135,7 @@ do_dataset() {
   # pull
   if [ -d "$D/raw" ] && [ "$(ls -1 "$D/raw"/*.tif 2>/dev/null | wc -l)" -gt 0 ]; then
     say "pull: already in the workspace, skipped"
+    cp -u "$NAS/$ds/raw/metadata.yaml" "$D/raw/" 2>/dev/null || true
   else
     local need; need=$(free_gb)
     if [ "$DRY" = 0 ] && [ "$need" -lt "$MIN_FREE_GB" ]; then
